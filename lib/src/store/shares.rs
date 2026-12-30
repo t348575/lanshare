@@ -1,6 +1,6 @@
 use rusqlite::{
     Connection, ToSql, params,
-    types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -195,10 +195,10 @@ fn new_id() -> Result<String, StoreError> {
 struct Json<T>(T);
 
 impl<T: Serialize> ToSql for Json<T> {
-    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         serde_json::to_string(&self.0)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
-            .to_sql(a)
+            .map(ToSqlOutput::from)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
     }
 }
 

@@ -10,55 +10,15 @@ use std::{
 };
 
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite_migration::{M, Migrations};
 
 pub use audit::{AuditDecision, AuditEntry, AuditFilter};
 pub use shares::{NewShare, Share, ShareFilter, SharePatch};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS shares (
-  id           TEXT PRIMARY KEY,
-  services     TEXT NOT NULL,
-  providers    TEXT,
-  valid_from   INTEGER NOT NULL,
-  valid_until  INTEGER NOT NULL,
-  created_at   INTEGER NOT NULL,
-  created_by   TEXT,
-  revoked_at   INTEGER,
-  note         TEXT
-);
-
-CREATE TABLE IF NOT EXISTS share_members (
-  share_id     TEXT NOT NULL REFERENCES shares(id),
-  email        TEXT NOT NULL COLLATE NOCASE,
-  added_at     INTEGER NOT NULL,
-  removed_at   INTEGER,
-  PRIMARY KEY (share_id, email, added_at)
-);
-CREATE INDEX IF NOT EXISTS share_members_live ON share_members(email) WHERE removed_at IS NULL;
-
-CREATE VIEW IF NOT EXISTS live_shares AS SELECT * FROM shares WHERE revoked_at IS NULL;
-CREATE VIEW IF NOT EXISTS live_members AS SELECT * FROM share_members WHERE removed_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS meta (
-  key   TEXT PRIMARY KEY,
-  value BLOB NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  at         INTEGER NOT NULL,
-  email      TEXT,
-  provider   TEXT,
-  host       TEXT,
-  decision   TEXT NOT NULL,
-  source_ip  TEXT,
-  share_id   TEXT
-);
-CREATE INDEX IF NOT EXISTS audit_at    ON audit(at);
-CREATE INDEX IF NOT EXISTS audit_email ON audit(email, at);
-";
+const MIGRATION_LIST: &[M] = &[M::up(include_str!("migrations/01-initial.sql"))];
+const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_LIST);
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -68,6 +28,8 @@ pub struct Store {
 pub enum StoreError {
     #[error("database: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("migration: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
     #[error("no system randomness: {0}")]
     Random(#[from] getrandom::Error),
     #[error("share not found")]
@@ -93,15 +55,16 @@ impl Store {
             }
         }
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA)?;
-        tx.execute(
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        if MIGRATIONS.to_latest(&mut conn).is_err() {
+            MIGRATIONS.to_latest(&mut conn)?;
+        }
+        conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES
                ('session_key', ?1), ('session_key_version', 1), ('config_version', 0),
                ('admin_token', ?2), ('gateway_token', ?3)",
             [&random::<32>()?, &random::<32>()?, &random::<32>()?],
         )?;
-        tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
