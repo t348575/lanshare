@@ -7,9 +7,16 @@ use subtle::ConstantTimeEq;
 
 pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 
+#[derive(Serialize)]
 pub struct SessionKey {
+    #[serde(serialize_with = "base64url")]
     pub key: [u8; 32],
+    #[serde(rename = "key_version")]
     pub version: u32,
+}
+
+fn base64url<S: serde::Serializer>(key: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&URL_SAFE_NO_PAD.encode(key))
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]

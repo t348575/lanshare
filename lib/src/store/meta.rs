@@ -25,6 +25,15 @@ impl Store {
         Ok(rotated)
     }
 
+    pub fn api_tokens(&self) -> Result<([u8; 32], [u8; 32]), StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT a.value, g.value FROM meta a, meta g
+             WHERE a.key = 'admin_token' AND g.key = 'gateway_token'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn config_version(&self) -> Result<u64, StoreError> {
         Ok(self.conn().query_row(
             "SELECT value FROM meta WHERE key = 'config_version'",
@@ -32,14 +41,14 @@ impl Store {
             |row| row.get(0),
         )?)
     }
+}
 
-    pub fn bump_config_version(&self) -> Result<u64, StoreError> {
-        Ok(self.conn().query_row(
-            "UPDATE meta SET value = value + 1 WHERE key = 'config_version' RETURNING value",
-            [],
-            |row| row.get(0),
-        )?)
-    }
+pub(super) fn bump_config_version(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(conn.query_row(
+        "UPDATE meta SET value = value + 1 WHERE key = 'config_version' RETURNING value",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn read_session_key(conn: &Connection) -> Result<SessionKey, StoreError> {

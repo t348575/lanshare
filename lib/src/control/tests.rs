@@ -1,0 +1,295 @@
+use std::{path::Path, time::Duration};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, Method, Request, StatusCode},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::store::{AuditFilter, NewShare, SharePatch};
+
+const CONFIG: &str = r#"
+share_domain = "share.example.net"
+
+[control_plane]
+url = "http://control.example.net:8080"
+
+[services.docs]
+backend_host = "10.0.0.1"
+backend_port = 443
+
+[oauth.google]
+type = "oidc"
+display_name = "Google"
+issuer = "https://accounts.google.com"
+client_id = "client"
+client_secret = "secret"
+"#;
+
+fn control() -> Arc<ControlPlane> {
+    let tls = TlsConfig {
+        cert_pem: "cert".to_owned(),
+        key_pem: "key".to_owned(),
+    };
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    Arc::new(ControlPlane::new(toml::from_str(CONFIG).unwrap(), store, tls).unwrap())
+}
+
+fn new_share(services: &[&str], valid_until: i64) -> NewShare {
+    NewShare {
+        emails: vec!["a@example.com".to_owned()],
+        services: services.iter().map(|s| s.to_string()).collect(),
+        providers: None,
+        valid_from: 0,
+        valid_until,
+        note: None,
+        created_by: None,
+    }
+}
+
+async fn call(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (parts.status, parts.headers, json)
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn gateway_port_serves_config_and_nothing_else() {
+    let control = control();
+    let router = gateway::router(control.clone());
+    let gw = bearer(&control.gateway_token);
+    let auth = [("authorization", gw.as_str())];
+
+    assert_eq!(
+        call(&router, Method::GET, "/api/shares", &auth, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    for method in [Method::POST, Method::PATCH, Method::PUT, Method::DELETE] {
+        let status = call(&router, method, "/api/gateway/config", &auth, None)
+            .await
+            .0;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let admin = bearer(&control.admin_token);
+    let status = call(
+        &router,
+        Method::GET,
+        "/api/gateway/config",
+        &[("authorization", &admin)],
+        None,
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn config_is_versioned_by_etag() {
+    let control = control();
+    let gateway = gateway::router(control.clone());
+    let admin = admin::router(control.clone());
+    let gw = bearer(&control.gateway_token);
+    let ad = bearer(&control.admin_token);
+
+    let (status, headers, body) = call(
+        &gateway,
+        Method::GET,
+        "/api/gateway/config",
+        &[("authorization", &gw)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["etag"], "\"0\"");
+    assert_eq!(body["session"]["key_version"], 1);
+
+    let unchanged = [("authorization", gw.as_str()), ("if-none-match", "\"0\"")];
+    let status = call(
+        &gateway,
+        Method::GET,
+        "/api/gateway/config",
+        &unchanged,
+        None,
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+    let share = json!({
+        "emails": ["a@example.com"], "services": ["docs"], "providers": null,
+        "valid_from": 0, "valid_until": 4_102_444_800_i64, "note": null, "created_by": null
+    });
+    let status = call(
+        &admin,
+        Method::POST,
+        "/api/shares",
+        &[("authorization", &ad)],
+        Some(share),
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, headers, body) = call(
+        &gateway,
+        Method::GET,
+        "/api/gateway/config",
+        &unchanged,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["etag"], "\"1\"");
+    assert_eq!(body["shares"][0]["emails"], json!(["a@example.com"]));
+}
+
+#[tokio::test]
+async fn admin_rejects_unknown_references_and_non_members() {
+    let control = control();
+    let router = admin::router(control.clone());
+    let ad = bearer(&control.admin_token);
+    let auth = [("authorization", ad.as_str())];
+
+    let mut share = json!({
+        "emails": ["a@example.com"], "services": ["photos"], "providers": null,
+        "valid_from": 0, "valid_until": 10, "note": null, "created_by": null
+    });
+    let (status, _, body) = call(
+        &router,
+        Method::POST,
+        "/api/shares",
+        &auth,
+        Some(share.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "unknown service photos");
+
+    share["services"] = json!(["docs"]);
+    share["providers"] = json!(["github"]);
+    let (status, _, body) = call(&router, Method::POST, "/api/shares", &auth, Some(share)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "unknown provider github");
+
+    let id = control
+        .store
+        .create(new_share(&["docs"], 10), 0)
+        .unwrap()
+        .id;
+    let (status, _, body) = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/shares/{id}"),
+        &auth,
+        Some(json!({ "remove_members": ["typo@example.com"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        format!("typo@example.com is not a live member of {id}")
+    );
+}
+
+#[tokio::test]
+async fn audit_port_only_appends() {
+    let control = control();
+    let router = audit::router(&control, audit::spawn_writer(control.store.clone()));
+    let gw = bearer(&control.gateway_token);
+    let auth = [("authorization", gw.as_str())];
+
+    for method in [Method::GET, Method::PATCH, Method::DELETE] {
+        let status = call(&router, method, "/api/gateway/audit", &auth, None)
+            .await
+            .0;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    let entry = json!([{
+        "at": 5, "email": "a@example.com", "provider": "google", "host": "docs.share.example.net",
+        "decision": "notfound", "source_ip": null, "share_id": null
+    }]);
+    let status = call(
+        &router,
+        Method::POST,
+        "/api/gateway/audit",
+        &auth,
+        Some(entry),
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for _ in 0..100 {
+        if !control
+            .store
+            .query(AuditFilter::default())
+            .unwrap()
+            .is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("audit entry never reached the store");
+}
+
+#[test]
+fn assembly_keeps_future_and_live_shares_only() {
+    let control = control();
+    let store = &control.store;
+    let future = store.create(new_share(&["docs"], 300), 0).unwrap();
+    store
+        .patch(
+            &future.id,
+            SharePatch {
+                valid_from: Some(200),
+                add_members: vec!["b@example.com".to_owned()],
+                remove_members: vec!["a@example.com".to_owned()],
+                ..SharePatch::default()
+            },
+            0,
+        )
+        .unwrap();
+    store.create(new_share(&["docs"], 100), 0).unwrap();
+    let revoked = store.create(new_share(&["docs"], 300), 0).unwrap();
+    store.revoke(&revoked.id, 0).unwrap();
+
+    let payload = assemble(&control.config, store, &control.tls, 100).unwrap();
+    let ids: Vec<_> = payload.shares.iter().map(|share| &share.id).collect();
+    assert_eq!(ids, [&future.id]);
+    assert_eq!(payload.shares[0].emails, ["b@example.com"]);
+    assert_eq!(payload.auth_subdomain, "auth");
+}

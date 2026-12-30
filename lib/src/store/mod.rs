@@ -97,8 +97,9 @@ impl Store {
         tx.execute_batch(SCHEMA)?;
         tx.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES
-               ('session_key', ?1), ('session_key_version', 1), ('config_version', 0)",
-            [&random::<32>()?[..]],
+               ('session_key', ?1), ('session_key_version', 1), ('config_version', 0),
+               ('admin_token', ?2), ('gateway_token', ?3)",
+            [&random::<32>()?, &random::<32>()?, &random::<32>()?],
         )?;
         tx.commit()?;
         Ok(Self {
@@ -312,11 +313,15 @@ mod tests {
     }
 
     #[test]
-    fn config_version_is_monotonic() {
+    fn every_mutation_bumps_the_config_version() {
         let store = memory();
         assert_eq!(store.config_version().unwrap(), 0);
-        assert_eq!(store.bump_config_version().unwrap(), 1);
-        assert_eq!(store.bump_config_version().unwrap(), 2);
+        let id = store.create(new_share(&["a@example.com"]), 50).unwrap().id;
+        assert_eq!(store.config_version().unwrap(), 1);
+        store.patch(&id, SharePatch::default(), 60).unwrap();
+        assert_eq!(store.config_version().unwrap(), 2);
+        store.revoke(&id, 70).unwrap();
+        assert_eq!(store.config_version().unwrap(), 3);
     }
 
     #[test]
@@ -332,13 +337,13 @@ mod tests {
             share_id: None,
         };
         store
-            .record(entry(10, "a@example.com", AuditDecision::Serve))
+            .record(&entry(10, "a@example.com", AuditDecision::Serve))
             .unwrap();
         store
-            .record(entry(20, "a@example.com", AuditDecision::NotFound))
+            .record(&entry(20, "a@example.com", AuditDecision::NotFound))
             .unwrap();
         store
-            .record(entry(30, "b@example.com", AuditDecision::NotFound))
+            .record(&entry(30, "b@example.com", AuditDecision::NotFound))
             .unwrap();
 
         let found = store

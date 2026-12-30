@@ -3,9 +3,12 @@ use rusqlite::{
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::{Store, StoreError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AuditDecision {
     Serve,
     Login,
@@ -33,7 +36,8 @@ impl FromSql for AuditDecision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditEntry {
     pub at: i64,
     pub email: Option<String>,
@@ -44,7 +48,8 @@ pub struct AuditEntry {
     pub share_id: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditFilter {
     pub email: Option<String>,
     pub since: Option<i64>,
@@ -52,7 +57,7 @@ pub struct AuditFilter {
 }
 
 impl Store {
-    pub fn record(&self, entry: AuditEntry) -> Result<(), StoreError> {
+    pub fn record(&self, entry: &AuditEntry) -> Result<(), StoreError> {
         self.conn().execute(
             "INSERT INTO audit (at, email, provider, host, decision, source_ip, share_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

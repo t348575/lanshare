@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use crate::config::{OAuthConfig, Service};
 use crate::session::SessionKey;
 
+#[derive(Serialize)]
 pub struct GatewayConfig {
     pub version: u64,
     pub share_domain: String,
@@ -16,12 +18,13 @@ pub struct GatewayConfig {
     pub tls: TlsConfig,
 }
 
+#[derive(Clone, Serialize)]
 pub struct TlsConfig {
     pub cert_pem: String,
     pub key_pem: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Share {
     pub id: String,
     pub emails: Vec<String>,

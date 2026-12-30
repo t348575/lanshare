@@ -2,13 +2,13 @@ use rusqlite::{
     Connection, ToSql, params,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Store, StoreError, random};
+use super::{Store, StoreError, meta::bump_config_version, random};
 
 const ID_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     pub id: String,
     pub emails: Vec<String>,
@@ -21,6 +21,8 @@ pub struct Share {
     pub note: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewShare {
     pub emails: Vec<String>,
     pub services: Vec<String>,
@@ -31,7 +33,8 @@ pub struct NewShare {
     pub created_by: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SharePatch {
     pub add_members: Vec<String>,
     pub remove_members: Vec<String>,
@@ -71,6 +74,7 @@ impl Store {
             ],
         )?;
         add_members(&tx, &id, &new.emails, now)?;
+        bump_config_version(&tx)?;
         let share = select(&tx, Some(&id), &ShareFilter::default())?.pop();
         tx.commit()?;
         share.ok_or(StoreError::NotFound)
@@ -113,20 +117,25 @@ impl Store {
             )?;
         }
         add_members(&tx, id, &patch.add_members, now)?;
+        bump_config_version(&tx)?;
         let share = select(&tx, Some(id), &ShareFilter::default())?.pop();
         tx.commit()?;
         share.ok_or(StoreError::NotFound)
     }
 
-    pub fn revoke(&self, id: &str, at: i64) -> Result<(), StoreError> {
-        let changed = self.conn().execute(
-            "UPDATE shares SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+    pub fn revoke(&self, id: &str, at: i64) -> Result<Share, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let share = select(&tx, Some(id), &ShareFilter::default())?
+            .pop()
+            .ok_or(StoreError::NotFound)?;
+        tx.execute(
+            "UPDATE shares SET revoked_at = ?2 WHERE id = ?1",
             params![id, at],
         )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound);
-        }
-        Ok(())
+        bump_config_version(&tx)?;
+        tx.commit()?;
+        Ok(share)
     }
 }
 
