@@ -196,13 +196,13 @@ async fn admin_rejects_unknown_references_and_non_members() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "unknown service photos");
+    assert_eq!(body["error"], "unknown service photos; configured: docs");
 
     share["services"] = json!(["docs"]);
     share["providers"] = json!(["github"]);
     let (status, _, body) = call(&router, Method::POST, "/api/shares", &auth, Some(share)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "unknown provider github");
+    assert_eq!(body["error"], "unknown provider github; configured: google");
 
     let id = control
         .store
@@ -222,6 +222,24 @@ async fn admin_rejects_unknown_references_and_non_members() {
         body["error"],
         format!("typo@example.com is not a live member of {id}")
     );
+
+    let uri = format!("/api/shares/{id}");
+    for (patch, error) in [
+        (
+            json!({ "add_services": ["photos"] }),
+            "unknown service photos; configured: docs".to_owned(),
+        ),
+        (
+            json!({ "remove_services": ["photos"] }),
+            format!("photos is not in {id}"),
+        ),
+    ] {
+        let (status, _, body) = call(&router, Method::PATCH, &uri, &auth, Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], error);
+    }
+    let (_, _, body) = call(&router, Method::GET, &uri, &auth, None).await;
+    assert_eq!(body["urls"], json!(["https://docs.share.example.net"]));
 }
 
 #[tokio::test]

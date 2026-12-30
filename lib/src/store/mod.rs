@@ -224,6 +224,22 @@ mod tests {
     }
 
     #[test]
+    fn patch_adds_and_removes_services_without_touching_the_rest() {
+        let store = memory();
+        let id = store.create(new_share(&["a@example.com"]), 50).unwrap().id;
+        let patch = |add: &[&str], remove: &[&str]| {
+            let patch = SharePatch {
+                add_services: add.iter().map(|s| s.to_string()).collect(),
+                remove_services: remove.iter().map(|s| s.to_string()).collect(),
+                ..SharePatch::default()
+            };
+            store.patch(&id, patch, 60).unwrap().services
+        };
+        assert_eq!(patch(&["photos", "docs"], &[]), ["docs", "photos"]);
+        assert_eq!(patch(&["wiki"], &["docs"]), ["photos", "wiki"]);
+    }
+
+    #[test]
     fn live_at_filters_by_window() {
         let store = memory();
         store.create(new_share(&["a@example.com"]), 50).unwrap();

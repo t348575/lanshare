@@ -31,6 +31,7 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Notify};
 
+pub use admin::{ServiceView, ShareView};
 pub use assemble::assemble;
 
 use crate::{

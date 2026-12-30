@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{ApiError, ControlPlane, push_after_mutation, require_token};
 use crate::{
@@ -19,6 +19,36 @@ use crate::{
 };
 
 type Control = State<Arc<ControlPlane>>;
+
+#[derive(Serialize, Deserialize)]
+pub struct ShareView {
+    #[serde(flatten)]
+    pub share: Share,
+    pub urls: Vec<String>,
+}
+
+impl ShareView {
+    fn new(cfg: &Config, share: Share) -> Self {
+        let urls = share
+            .services
+            .iter()
+            .filter(|name| cfg.services.contains_key(*name))
+            .map(|name| service_url(cfg, name))
+            .collect();
+        Self { share, urls }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ServiceView {
+    #[serde(flatten)]
+    pub service: Service,
+    pub url: String,
+}
+
+fn service_url(cfg: &Config, name: &str) -> String {
+    format!("https://{name}.{}", cfg.share_domain)
+}
 
 pub fn router(control: Arc<ControlPlane>) -> Router {
     Router::new()
@@ -47,40 +77,47 @@ struct ListQuery {
 async fn list(
     State(control): Control,
     Query(query): Query<ListQuery>,
-) -> Result<Json<Vec<Share>>, ApiError> {
+) -> Result<Json<Vec<ShareView>>, ApiError> {
     let filter = ShareFilter {
         email: query.email,
         live_at: query.live.then(|| Utc::now().timestamp()),
     };
-    Ok(Json(control.store.list(filter)?))
+    let cfg = control.config.load();
+    let shares = control.store.list(filter)?;
+    Ok(Json(
+        shares
+            .into_iter()
+            .map(|share| ShareView::new(&cfg, share))
+            .collect(),
+    ))
 }
 
 async fn create(
     State(control): Control,
     Json(new): Json<NewShare>,
-) -> Result<Json<Share>, ApiError> {
-    known(
-        &control.config.load(),
-        &new.services,
-        new.providers.as_deref(),
-    )?;
-    Ok(Json(control.store.create(new, Utc::now().timestamp())?))
+) -> Result<Json<ShareView>, ApiError> {
+    let cfg = control.config.load();
+    known(&cfg, &new.services, new.providers.as_deref())?;
+    let share = control.store.create(new, Utc::now().timestamp())?;
+    Ok(Json(ShareView::new(&cfg, share)))
 }
 
-async fn show(State(control): Control, Path(id): Path<String>) -> Result<Json<Share>, ApiError> {
-    control.store.get(&id)?.map(Json).ok_or(ApiError::NotFound)
+async fn show(
+    State(control): Control,
+    Path(id): Path<String>,
+) -> Result<Json<ShareView>, ApiError> {
+    let share = control.store.get(&id)?.ok_or(ApiError::NotFound)?;
+    Ok(Json(ShareView::new(&control.config.load(), share)))
 }
 
 async fn patch(
     State(control): Control,
     Path(id): Path<String>,
     Json(patch): Json<SharePatch>,
-) -> Result<Json<Share>, ApiError> {
-    known(
-        &control.config.load(),
-        patch.services.as_deref().unwrap_or_default(),
-        None,
-    )?;
+) -> Result<Json<ShareView>, ApiError> {
+    let cfg = control.config.load();
+    known(&cfg, patch.services.as_deref().unwrap_or_default(), None)?;
+    known(&cfg, &patch.add_services, None)?;
     let share = control.store.get(&id)?.ok_or(ApiError::NotFound)?;
     if let Some(email) = patch.remove_members.iter().find(|email| {
         !share
@@ -92,19 +129,40 @@ async fn patch(
             "{email} is not a live member of {id}"
         )));
     }
-    Ok(Json(control.store.patch(
-        &id,
-        patch,
-        Utc::now().timestamp(),
-    )?))
+    let current = patch.services.as_ref().unwrap_or(&share.services);
+    if let Some(service) = patch
+        .remove_services
+        .iter()
+        .find(|name| !current.contains(name))
+    {
+        return Err(ApiError::Invalid(format!("{service} is not in {id}")));
+    }
+    let share = control.store.patch(&id, patch, Utc::now().timestamp())?;
+    Ok(Json(ShareView::new(&cfg, share)))
 }
 
-async fn revoke(State(control): Control, Path(id): Path<String>) -> Result<Json<Share>, ApiError> {
-    Ok(Json(control.store.revoke(&id, Utc::now().timestamp())?))
+async fn revoke(
+    State(control): Control,
+    Path(id): Path<String>,
+) -> Result<Json<ShareView>, ApiError> {
+    let share = control.store.revoke(&id, Utc::now().timestamp())?;
+    Ok(Json(ShareView::new(&control.config.load(), share)))
 }
 
-async fn services(State(control): Control) -> Json<BTreeMap<String, Service>> {
-    Json(control.config.load().services.clone())
+async fn services(State(control): Control) -> Json<BTreeMap<String, ServiceView>> {
+    let cfg = control.config.load();
+    Json(
+        cfg.services
+            .iter()
+            .map(|(name, service)| {
+                let view = ServiceView {
+                    service: service.clone(),
+                    url: service_url(&cfg, name),
+                };
+                (name.clone(), view)
+            })
+            .collect(),
+    )
 }
 
 async fn gateway(State(control): Control) -> Result<Json<serde_json::Value>, ApiError> {
@@ -137,14 +195,30 @@ fn known(cfg: &Config, services: &[String], providers: Option<&[String]>) -> Res
         .iter()
         .find(|name| !cfg.services.contains_key(*name))
     {
-        return Err(ApiError::Invalid(format!("unknown service {service}")));
+        return Err(ApiError::Invalid(unknown(
+            "service",
+            service,
+            cfg.services.keys(),
+        )));
     }
     if let Some(provider) = providers
         .unwrap_or_default()
         .iter()
         .find(|id| !cfg.oauth.contains_key(*id))
     {
-        return Err(ApiError::Invalid(format!("unknown provider {provider}")));
+        return Err(ApiError::Invalid(unknown(
+            "provider",
+            provider,
+            cfg.oauth.keys(),
+        )));
     }
     Ok(())
+}
+
+fn unknown<'a>(kind: &str, name: &str, configured: impl Iterator<Item = &'a String>) -> String {
+    let configured: Vec<&str> = configured.map(String::as_str).collect();
+    format!(
+        "unknown {kind} {name}; configured: {}",
+        configured.join(", ")
+    )
 }

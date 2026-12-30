@@ -39,6 +39,8 @@ pub struct SharePatch {
     pub add_members: Vec<String>,
     pub remove_members: Vec<String>,
     pub services: Option<Vec<String>>,
+    pub add_services: Vec<String>,
+    pub remove_services: Vec<String>,
     pub valid_from: Option<i64>,
     pub valid_until: Option<i64>,
     pub note: Option<String>,
@@ -108,6 +110,22 @@ impl Store {
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound);
+        }
+        if !patch.add_services.is_empty() || !patch.remove_services.is_empty() {
+            let Json(mut services): Json<Vec<String>> =
+                tx.query_row("SELECT services FROM shares WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })?;
+            services.retain(|name| !patch.remove_services.contains(name));
+            for name in patch.add_services {
+                if !services.contains(&name) {
+                    services.push(name);
+                }
+            }
+            tx.execute(
+                "UPDATE shares SET services = ?2 WHERE id = ?1",
+                params![id, Json(&services)],
+            )?;
         }
         for email in &patch.remove_members {
             tx.execute(
