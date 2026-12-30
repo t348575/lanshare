@@ -8,6 +8,7 @@ docker run --rm \
   -e MESH_AUTHKEY=... \
   -e LANSHARE_GATEWAY_TOKEN=... \
   -e LANSHARE_CONFIG_URL=http://<control-plane>:9443/api/gateway/config \
+  -e LANSHARE_AUDIT_URL=http://<control-plane>:9444/api/gateway/audit \
   -p 8443:443 lanshare
 ```
 
@@ -16,6 +17,7 @@ docker run --rm \
 | `MESH_AUTHKEY` | yes: ephemeral, pre-authorized, tagged `tag:lanshare-gw` | |
 | `LANSHARE_GATEWAY_TOKEN` | yes: the control plane's `gateway_token` | |
 | `LANSHARE_CONFIG_URL` | yes: reached through the mesh | |
+| `LANSHARE_AUDIT_URL` | yes: reached through the mesh | |
 | `MESH_HOSTNAME` | no | `lanshare-gw` |
 | `MESH_SOCKS_PORT` | no | `1055` |
 | `RELOAD_PORT` | no | `8080`, loopback only, published to the mesh |

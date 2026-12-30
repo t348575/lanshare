@@ -2,15 +2,14 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-use http_body_util::{Either, Full};
 use hyper::{
     HeaderMap, Request, Response, StatusCode, Uri,
-    body::{Bytes, Incoming},
+    body::Incoming,
     client::conn::http1,
     header::{
         CONNECTION, COOKIE, FORWARDED, HOST, HeaderName, HeaderValue, InvalidHeaderValue,
@@ -20,9 +19,12 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{InvalidDnsNameError, ServerName};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{Body, Gateway, SESSION_COOKIE};
+use super::{Body, Gateway, SESSION_COOKIE, respond};
 use crate::{authz::Backend, transport::BoxedStream};
+
+const MAX_UPSTREAM_CONNECTIONS: usize = 256;
 
 const HOP_BY_HOP: [HeaderName; 8] = [
     CONNECTION,
@@ -47,18 +49,24 @@ enum ProxyError {
     Header(#[from] InvalidHeaderValue),
 }
 
-struct Active(Arc<AtomicUsize>);
+struct Active {
+    count: Arc<AtomicUsize>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
 
 impl Active {
-    fn new(count: &Arc<AtomicUsize>) -> Self {
+    fn new(count: &Arc<AtomicUsize>, permit: &Arc<OwnedSemaphorePermit>) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
-        Self(count.clone())
+        Self {
+            count: count.clone(),
+            _permit: permit.clone(),
+        }
     }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -68,13 +76,26 @@ pub(super) async fn forward(
     request: Request<Incoming>,
     peer: SocketAddr,
 ) -> Response<Body> {
-    match proxy(gateway, &backend, request, peer).await {
+    let limit = gateway
+        .upstreams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((backend.host.clone(), backend.port))
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_UPSTREAM_CONNECTIONS)))
+        .clone();
+    let Ok(permit) = limit.try_acquire_owned() else {
+        tracing::warn!(host = %backend.host, port = backend.port, "upstream connection cap reached");
+        return respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain; charset=utf-8",
+            "",
+        );
+    };
+    match proxy(gateway, &backend, request, peer, Arc::new(permit)).await {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(%error, host = %backend.host, port = backend.port, "upstream failed");
-            let mut response = Response::new(Either::Right(Full::new(Bytes::new())));
-            *response.status_mut() = StatusCode::BAD_GATEWAY;
-            response
+            respond(StatusCode::BAD_GATEWAY, "text/plain; charset=utf-8", "")
         }
     }
 }
@@ -84,6 +105,7 @@ async fn proxy(
     backend: &Backend,
     mut request: Request<Incoming>,
     peer: SocketAddr,
+    permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<Response<Body>, ProxyError> {
     let authority = backend.host_override.as_deref().unwrap_or(&backend.host);
     let upgrading = request.headers().contains_key(UPGRADE);
@@ -123,7 +145,7 @@ async fn proxy(
         stream = Box::pin(gateway.connector.connect(name, stream).await?) as BoxedStream;
     }
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-    let active = Active::new(&gateway.active);
+    let active = Active::new(&gateway.active, &permit);
     tokio::spawn(async move {
         let _active = active;
         if let Err(error) = connection.with_upgrades().await {
@@ -137,7 +159,7 @@ async fn proxy(
     let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switching && let Some(guest) = guest_upgrade {
         let upstream = hyper::upgrade::on(&mut response);
-        let active = Active::new(&gateway.active);
+        let active = Active::new(&gateway.active, &permit);
         tokio::spawn(async move {
             let _active = active;
             let (Ok(guest), Ok(upstream)) = tokio::join!(guest, upstream) else {
@@ -155,7 +177,7 @@ async fn proxy(
     }
     strip_hop_by_hop(response.headers_mut(), switching);
     filter_set_cookies(response.headers_mut());
-    Ok(response.map(Either::Left))
+    Ok(response.map(http_body_util::Either::Left))
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap, upgrading: bool) {

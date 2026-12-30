@@ -34,6 +34,15 @@ impl Store {
         )?)
     }
 
+    pub fn rotate_gateway_token(&self) -> Result<[u8; 32], StoreError> {
+        let token = random::<32>()?;
+        self.conn().execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'gateway_token'",
+            [&token[..]],
+        )?;
+        Ok(token)
+    }
+
     pub fn bump_config_version(&self) -> Result<u64, StoreError> {
         bump_config_version(&self.conn())
     }

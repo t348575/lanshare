@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{OptionExt, Result, WrapErr, bail};
 use http_body_util::{BodyExt, Full};
@@ -88,6 +88,12 @@ enum Commands {
             default_value = "http://127.0.0.1:9443/api/gateway/config"
         )]
         config_url: hyper::Uri,
+        #[arg(
+            long,
+            env = "LANSHARE_AUDIT_URL",
+            default_value = "http://127.0.0.1:9444/api/gateway/audit"
+        )]
+        audit_url: hyper::Uri,
         #[arg(long, default_value = "0.0.0.0:443")]
         listen: SocketAddr,
         #[arg(
@@ -133,9 +139,9 @@ enum ShareCommand {
             help = "Restrict to these provider ids [default: any]"
         )]
         providers: Vec<String>,
-        #[arg(long, help = "RFC 3339 start [default: now]")]
+        #[arg(long, value_parser = when, help = "Start: RFC 3339, or from now like 2h [default: now]")]
         from: Option<DateTime<Utc>>,
-        #[arg(long, help = "RFC 3339 end, exclusive")]
+        #[arg(long, value_parser = when, help = "End, exclusive: RFC 3339, or from now like 30m, 12h, 7d, 2w")]
         until: DateTime<Utc>,
         #[arg(long)]
         note: Option<String>,
@@ -154,9 +160,9 @@ enum ShareCommand {
         remove_members: Vec<String>,
         #[arg(long = "service", help = "Replace the service list")]
         services: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = when)]
         from: Option<DateTime<Utc>>,
-        #[arg(long)]
+        #[arg(long, value_parser = when)]
         until: Option<DateTime<Utc>>,
         #[arg(long)]
         note: Option<String>,
@@ -234,6 +240,7 @@ async fn main() -> Result<()> {
         }
         Commands::Serve {
             config_url,
+            audit_url,
             listen,
             internal_listen,
             socks5,
@@ -245,7 +252,7 @@ async fn main() -> Result<()> {
                 Some(socks) => socks.clone(),
                 None => Arc::new(DirectTransport),
             };
-            let gateway = Gateway::start(config_url, token, transport).await?;
+            let gateway = Gateway::start(config_url, audit_url, token, transport).await?;
             let proxy_gone = async {
                 match &socks {
                     Some(socks) => socks.until_unreachable().await,
@@ -267,6 +274,28 @@ async fn main() -> Result<()> {
         }
         Commands::Share { admin_url, cmd } => share(admin_url, cmd).await,
     }
+}
+
+fn when(value: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(at) = value.parse() {
+        return Ok(at);
+    }
+    let split = value.len().saturating_sub(1);
+    let (Some(amount), Some(unit)) = (value.get(..split), value.get(split..)) else {
+        return Err(format!("{value}: expected RFC 3339 or a duration like 7d"));
+    };
+    let amount: i64 = amount
+        .parse()
+        .map_err(|_| format!("{value}: expected RFC 3339 or a duration like 7d"))?;
+    let step = match unit {
+        "m" => TimeDelta::try_minutes(amount),
+        "h" => TimeDelta::try_hours(amount),
+        "d" => TimeDelta::try_days(amount),
+        "w" => TimeDelta::try_weeks(amount),
+        _ => None,
+    };
+    step.and_then(|step| Utc::now().checked_add_signed(step))
+        .ok_or_else(|| format!("{value}: expected a duration in m, h, d or w"))
 }
 
 fn dns_token() -> Result<String> {
@@ -406,4 +435,20 @@ fn default_state_dir() -> Result<PathBuf> {
     env::home_dir()
         .map(|home| home.join(".config/lanshare"))
         .ok_or_eyre("no home directory")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_accepts_timestamps_and_durations_from_now() {
+        let at = "2027-01-15T00:00:00Z";
+        assert_eq!(when(at).unwrap(), at.parse::<DateTime<Utc>>().unwrap());
+        let week = when("7d").unwrap() - Utc::now();
+        assert!((TimeDelta::days(7) - week).num_seconds().abs() <= 1);
+        for bad in ["7", "d", "7y", "-", "", "é"] {
+            assert!(when(bad).is_err(), "{bad}");
+        }
+    }
 }

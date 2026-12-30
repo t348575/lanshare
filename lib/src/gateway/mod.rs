@@ -1,13 +1,16 @@
+mod audit;
 mod auth;
 mod proxy;
 mod reload;
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,11 +18,15 @@ use std::{
 
 use arc_swap::ArcSwap;
 use chrono::Utc;
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use http_body_util::{Either, Full};
 use hyper::{
     HeaderMap, Request, Response, StatusCode, Uri,
     body::{Bytes, Incoming},
-    header::{CONTENT_TYPE, COOKIE, HOST, HeaderValue, LOCATION},
+    header::{
+        CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, HeaderValue, LOCATION,
+        REFERRER_POLICY, X_FRAME_OPTIONS,
+    },
     server::conn::http1,
     service::service_fn,
 };
@@ -31,7 +38,10 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, broadcast::Sender},
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use url::form_urlencoded;
 
@@ -40,6 +50,7 @@ use crate::{
     config::source::{HttpSource, SourceError},
     oauth::{self, HttpClient, OAuthError, Providers},
     session,
+    store::{AuditDecision, AuditEntry},
     transport::Transport,
 };
 
@@ -48,6 +59,13 @@ pub const SESSION_COOKIE: &str = "lanshare_session";
 const BOOT_ATTEMPTS: u32 = 5;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HEADERS: usize = 100;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const AUTH_REQUESTS_PER_MINUTE: NonZeroU32 = match NonZeroU32::new(30) {
+    Some(rate) => rate,
+    None => NonZeroU32::MIN,
+};
+const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub type Body = Either<Incoming, Full<Bytes>>;
 
@@ -59,6 +77,9 @@ pub struct Gateway {
     http: HttpClient,
     active: Arc<AtomicUsize>,
     last_request: AtomicI64,
+    audit: Sender<AuditEntry>,
+    auth_requests: DefaultKeyedRateLimiter<IpAddr>,
+    upstreams: Mutex<HashMap<(String, u16), Arc<Semaphore>>>,
 }
 
 struct RuntimeState {
@@ -96,9 +117,15 @@ impl RuntimeState {
 impl Gateway {
     pub async fn start(
         config_url: Uri,
+        audit_url: Uri,
         token: String,
         transport: Arc<dyn Transport>,
     ) -> Result<Arc<Self>, GatewayError> {
+        let audit = audit::spawn(HttpSource::new(
+            audit_url,
+            token.clone(),
+            transport.clone(),
+        )?);
         let source = HttpSource::new(config_url, token, transport.clone())?;
         let mut attempt = 0;
         let config = loop {
@@ -128,6 +155,9 @@ impl Gateway {
             http,
             active: Arc::default(),
             last_request: AtomicI64::default(),
+            audit,
+            auth_requests: RateLimiter::keyed(Quota::per_minute(AUTH_REQUESTS_PER_MINUTE)),
+            upstreams: Mutex::default(),
         }))
     }
 
@@ -143,6 +173,7 @@ impl Gateway {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
+                poller.auth_requests.retain_recent();
                 poller.refresh().await;
             }
         });
@@ -171,6 +202,8 @@ impl Gateway {
                 let served = http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(HEADER_READ_TIMEOUT)
+                    .max_headers(MAX_HEADERS)
+                    .max_buf_size(MAX_HEADER_BYTES)
                     .serve_connection(TokioIo::new(stream), service)
                     .with_upgrades()
                     .await;
@@ -214,6 +247,9 @@ impl Gateway {
             .unwrap_or_default()
             .to_owned();
         if authz::subdomain(config, &host).as_deref() == Some(config.auth_subdomain.as_str()) {
+            if self.auth_requests.check_key(&peer.ip()).is_err() {
+                return not_found();
+            }
             return auth::handle(&state, &request, now).await;
         }
         let identity = cookie(request.headers(), SESSION_COOKIE)
@@ -223,8 +259,25 @@ impl Gateway {
                 provider_id: claims.p,
             });
 
-        match authorize(config, &host, identity.as_ref(), now) {
-            Decision::Serve { backend } => proxy::forward(self, backend, request, peer).await,
+        let decision = authorize(config, &host, identity.as_ref(), now);
+        let _ = self.audit.send(AuditEntry {
+            at: now.timestamp(),
+            email: identity.as_ref().map(|who| who.email.clone()),
+            provider: identity.as_ref().map(|who| who.provider_id.clone()),
+            host: Some(host.clone()),
+            decision: match decision {
+                Decision::Serve { .. } => AuditDecision::Serve,
+                Decision::Login { .. } => AuditDecision::Login,
+                Decision::NotFound => AuditDecision::NotFound,
+            },
+            source_ip: Some(peer.ip().to_string()),
+            share_id: match &decision {
+                Decision::Serve { share_id, .. } => Some(share_id.clone()),
+                _ => None,
+            },
+        });
+        match decision {
+            Decision::Serve { backend, .. } => proxy::forward(self, backend, request, peer).await,
             Decision::Login { rd } => {
                 let path = request
                     .uri()
@@ -277,9 +330,11 @@ fn respond(
 ) -> Response<Body> {
     let mut response = Response::new(Either::Right(Full::new(body.into())));
     *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(PAGE_CSP));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
 }
 

@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     middleware::from_fn_with_state,
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -27,6 +27,7 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         .route("/api/services", get(services))
         .route("/api/audit", get(audit))
         .route("/api/gateway", get(gateway))
+        .route("/api/gateway/token", post(rotate_gateway_token))
         .route_layer(from_fn_with_state(control.clone(), push_after_mutation))
         .route_layer(from_fn_with_state(
             control.admin_token.clone(),
@@ -112,6 +113,16 @@ async fn gateway(State(control): Control) -> Result<Json<serde_json::Value>, Api
         "config_version": control.store.config_version()?,
         "last_fetch_at": (fetched > 0).then_some(fetched),
     })))
+}
+
+async fn rotate_gateway_token(
+    State(control): Control,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = control.rotate_gateway_token().map_err(|error| {
+        tracing::error!(%error, "gateway token rotation failed");
+        ApiError::Internal
+    })?;
+    Ok(Json(serde_json::json!({ "token": token })))
 }
 
 async fn audit(

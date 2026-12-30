@@ -16,6 +16,7 @@ share_domain = "share.example.net"
 
 [control_plane]
 url = "http://control.example.net:8080"
+audit_url = "http://control.example.net:8081"
 
 [services.docs]
 backend_host = "10.0.0.1"
@@ -87,7 +88,7 @@ fn bearer(token: &str) -> String {
 async fn gateway_port_serves_config_and_nothing_else() {
     let control = control();
     let router = gateway::router(control.clone());
-    let gw = bearer(&control.gateway_token);
+    let gw = bearer(&control.gateway_token.load());
     let auth = [("authorization", gw.as_str())];
 
     assert_eq!(
@@ -102,7 +103,7 @@ async fn gateway_port_serves_config_and_nothing_else() {
             .0;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
-    let admin = bearer(&control.admin_token);
+    let admin = bearer(&control.admin_token.load());
     let status = call(
         &router,
         Method::GET,
@@ -120,8 +121,8 @@ async fn config_is_versioned_by_etag() {
     let control = control();
     let gateway = gateway::router(control.clone());
     let admin = admin::router(control.clone());
-    let gw = bearer(&control.gateway_token);
-    let ad = bearer(&control.admin_token);
+    let gw = bearer(&control.gateway_token.load());
+    let ad = bearer(&control.admin_token.load());
 
     let (status, headers, body) = call(
         &gateway,
@@ -179,7 +180,7 @@ async fn config_is_versioned_by_etag() {
 async fn admin_rejects_unknown_references_and_non_members() {
     let control = control();
     let router = admin::router(control.clone());
-    let ad = bearer(&control.admin_token);
+    let ad = bearer(&control.admin_token.load());
     let auth = [("authorization", ad.as_str())];
 
     let mut share = json!({
@@ -227,7 +228,7 @@ async fn admin_rejects_unknown_references_and_non_members() {
 async fn audit_port_only_appends() {
     let control = control();
     let router = audit::router(&control, audit::spawn_writer(control.store.clone()));
-    let gw = bearer(&control.gateway_token);
+    let gw = bearer(&control.gateway_token.load());
     let auth = [("authorization", gw.as_str())];
 
     for method in [Method::GET, Method::PATCH, Method::DELETE] {
@@ -297,7 +298,7 @@ fn assembly_keeps_future_and_live_shares_only() {
 #[tokio::test]
 async fn http_source_fetches_then_honours_the_etag() {
     let control = control();
-    let token = control.gateway_token.to_string();
+    let token = control.gateway_token.load().to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/api/gateway/config",
@@ -366,7 +367,7 @@ async fn admin_mutations_push_a_reload_to_the_gateway() {
 
     let control = control();
     tokio::spawn(control.clone().push_reloads(url.parse().unwrap()));
-    let token = format!("Bearer {}", control.admin_token);
+    let token = format!("Bearer {}", control.admin_token.load());
     let router = admin::router(control.clone());
     let (status, _, _) = call(
         &router,
@@ -380,4 +381,43 @@ async fn admin_mutations_push_a_reload_to_the_gateway() {
     tokio::time::timeout(Duration::from_secs(5), pushes.notified())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn rotating_the_gateway_token_retires_the_old_one() {
+    let control = control();
+    let gateway = gateway::router(control.clone());
+    let admin = admin::router(control.clone());
+    let old = bearer(&control.gateway_token.load());
+    let ad = bearer(&control.admin_token.load());
+
+    let (status, _, body) = call(
+        &admin,
+        Method::POST,
+        "/api/gateway/token",
+        &[("authorization", &ad)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let new = bearer(body["token"].as_str().unwrap());
+    assert_ne!(new, old);
+
+    let fetch = |token: String| {
+        let gateway = gateway.clone();
+        async move {
+            let headers = [("authorization", token.as_str())];
+            call(&gateway, Method::GET, "/api/gateway/config", &headers, None)
+                .await
+                .0
+        }
+    };
+    assert_eq!(fetch(old).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(fetch(new).await, StatusCode::OK);
+    assert_eq!(
+        control.store.api_tokens().unwrap().1.to_vec(),
+        URL_SAFE_NO_PAD
+            .decode(control.gateway_token.load().as_str())
+            .unwrap()
+    );
 }

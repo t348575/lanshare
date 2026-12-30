@@ -4,6 +4,7 @@ set -eu
 : "${MESH_AUTHKEY:?must be set}"
 : "${LANSHARE_GATEWAY_TOKEN:?must be set}"
 : "${LANSHARE_CONFIG_URL:?must be set}"
+: "${LANSHARE_AUDIT_URL:?must be set}"
 SOCKS_PORT="${MESH_SOCKS_PORT:-1055}"
 RELOAD_PORT="${RELOAD_PORT:-8080}"
 STATE_DIR="${MESH_STATE_DIR:-/var/lib/tailscale}"

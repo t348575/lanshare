@@ -50,9 +50,12 @@ pub struct ControlPlane {
     store: Arc<Store>,
     tls: ArcSwap<TlsConfig>,
     last_gateway_fetch: AtomicI64,
-    admin_token: Arc<str>,
-    gateway_token: Arc<str>,
+    admin_token: Token,
+    gateway_token: Token,
+    token_dir: Option<PathBuf>,
 }
+
+type Token = Arc<ArcSwap<String>>;
 
 pub struct Listeners {
     pub admin: SocketAddr,
@@ -72,8 +75,9 @@ impl ControlPlane {
     pub fn new(config: Config, store: Store, tls: TlsConfig) -> Result<Self, StoreError> {
         let (admin, gateway) = store.api_tokens()?;
         Ok(Self {
-            admin_token: URL_SAFE_NO_PAD.encode(admin).into(),
-            gateway_token: URL_SAFE_NO_PAD.encode(gateway).into(),
+            admin_token: Arc::new(ArcSwap::from_pointee(URL_SAFE_NO_PAD.encode(admin))),
+            gateway_token: Arc::new(ArcSwap::from_pointee(URL_SAFE_NO_PAD.encode(gateway))),
+            token_dir: None,
             config: ArcSwap::from_pointee(config),
             changed: Notify::new(),
             store: Arc::new(store),
@@ -83,16 +87,31 @@ impl ControlPlane {
     }
 
     pub fn open(config: Config, state_dir: &Path, tls: TlsConfig) -> Result<Self, ControlError> {
-        let control = Self::new(config, Store::open(&state_dir.join("lanshare.db"))?, tls)?;
+        let mut control = Self::new(config, Store::open(&state_dir.join("lanshare.db"))?, tls)?;
+        control.token_dir = Some(state_dir.to_owned());
         for (name, token) in [
             ("admin_token", &control.admin_token),
             ("gateway_token", &control.gateway_token),
         ] {
-            let path = state_dir.join(name);
-            write_private(&path, token.as_bytes())
-                .map_err(|source| ControlError::Io { path, source })?;
+            control.save_token(name, &token.load())?;
         }
         Ok(control)
+    }
+
+    fn save_token(&self, name: &str, token: &str) -> Result<(), ControlError> {
+        let Some(dir) = &self.token_dir else {
+            return Ok(());
+        };
+        let path = dir.join(name);
+        write_private(&path, token.as_bytes()).map_err(|source| ControlError::Io { path, source })
+    }
+
+    fn rotate_gateway_token(&self) -> Result<String, ControlError> {
+        let token = URL_SAFE_NO_PAD.encode(self.store.rotate_gateway_token()?);
+        self.save_token("gateway_token", &token)?;
+        self.gateway_token.store(Arc::new(token.clone()));
+        tracing::info!("gateway token rotated");
+        Ok(token)
     }
 
     pub async fn serve(
@@ -240,14 +259,14 @@ async fn bind(name: &str, addr: SocketAddr) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+async fn require_token(State(token): State<Token>, request: Request, next: Next) -> Response {
     let presented = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
-    if bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
+    if bool::from(presented.as_bytes().ct_eq(token.load().as_bytes())) {
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()

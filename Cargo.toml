@@ -9,6 +9,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
 getrandom = "0.4.4"
+governor = "0.10.4"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
 instant-acme = { version = "0.8.6", features = ["rcgen"] }

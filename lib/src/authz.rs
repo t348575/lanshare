@@ -51,7 +51,7 @@ pub struct Identity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Serve { backend: Backend },
+    Serve { backend: Backend, share_id: String },
     Login { rd: String },
     NotFound,
 }
@@ -68,23 +68,24 @@ pub fn authorize(
         };
     };
 
-    match service_for_host(cfg, host) {
-        Some((name, service))
-            if cfg
-                .shares
-                .iter()
-                .any(|share| grants(share, identity, name, now)) =>
-        {
-            Decision::Serve {
-                backend: Backend {
-                    host: service.backend_host.clone(),
-                    port: service.backend_port,
-                    tls: service.tls,
-                    host_override: service.host_override.clone(),
-                },
-            }
-        }
-        _ => Decision::NotFound,
+    let Some((name, service)) = service_for_host(cfg, host) else {
+        return Decision::NotFound;
+    };
+    match cfg
+        .shares
+        .iter()
+        .find(|share| grants(share, identity, name, now))
+    {
+        Some(share) => Decision::Serve {
+            share_id: share.id.clone(),
+            backend: Backend {
+                host: service.backend_host.clone(),
+                port: service.backend_port,
+                tls: service.tls,
+                host_override: service.host_override.clone(),
+            },
+        },
+        None => Decision::NotFound,
     }
 }
 
@@ -222,6 +223,7 @@ mod tests {
                 tls: true,
                 host_override: Some("docs.internal.example".to_owned()),
             },
+            share_id: "k3ph2wqx".to_owned(),
         }
     }
 

@@ -1,11 +1,11 @@
 use std::{io, sync::Arc, time::Duration};
 
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::{
     Request, StatusCode, Uri,
     body::Bytes,
     client::conn::http1,
-    header::{AUTHORIZATION, HOST, IF_NONE_MATCH},
+    header::{AUTHORIZATION, CONTENT_TYPE, HOST, IF_NONE_MATCH},
 };
 use hyper_util::rt::TokioIo;
 
@@ -68,13 +68,35 @@ impl HttpSource {
             .map_err(|_| SourceError::Timeout)?
     }
 
+    pub async fn post(&self, json: Vec<u8>) -> Result<(), SourceError> {
+        tokio::time::timeout(FETCH_TIMEOUT, async {
+            let request = self
+                .request(Request::post(&self.path))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(json)))?;
+            let stream = self.transport.dial(&self.host, self.port).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            match sender.send_request(request).await?.status() {
+                status if status.is_success() => Ok(()),
+                status => Err(SourceError::Status(status)),
+            }
+        })
+        .await
+        .map_err(|_| SourceError::Timeout)?
+    }
+
+    fn request(&self, builder: hyper::http::request::Builder) -> hyper::http::request::Builder {
+        builder
+            .header(HOST, &self.authority)
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+    }
+
     async fn fetch_now(&self, running: Option<u64>) -> Result<Option<GatewayConfig>, SourceError> {
         let stream = self.transport.dial(&self.host, self.port).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
-        let mut request = Request::get(&self.path)
-            .header(HOST, &self.authority)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token));
+        let mut request = self.request(Request::get(&self.path));
         if let Some(version) = running {
             request = request.header(IF_NONE_MATCH, format!("\"{version}\""));
         }

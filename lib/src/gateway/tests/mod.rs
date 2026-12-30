@@ -9,7 +9,7 @@ use axum::{
     extract::State,
     http::HeaderMap as AxumHeaders,
     response::{AppendHeaders, IntoResponse},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use http_body_util::{BodyExt, Empty};
@@ -17,7 +17,7 @@ use hyper::{
     Request, Response,
     body::Bytes,
     client::conn::http1 as client,
-    header::{CONNECTION, IF_NONE_MATCH, SET_COOKIE, UPGRADE},
+    header::{CONNECTION, CONTENT_SECURITY_POLICY, IF_NONE_MATCH, SET_COOKIE, UPGRADE},
 };
 use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
@@ -33,10 +33,12 @@ use crate::{
     authz::Share,
     config::{OAuthConfig, OAuthProviderConfig, OAuthProviderKind, Service},
     session::{Claims, SessionKey},
+    store::{AuditDecision, AuditEntry},
     transport::DirectTransport,
 };
 
 type Shared = Arc<Mutex<GatewayConfig>>;
+type Audited = Arc<Mutex<Vec<AuditEntry>>>;
 
 struct Harness {
     gateway: Arc<Gateway>,
@@ -45,6 +47,7 @@ struct Harness {
     ca: String,
     cookie: String,
     oidc: Arc<oidc::Mock>,
+    audited: Audited,
 }
 
 fn certificate() -> TlsConfig {
@@ -152,14 +155,24 @@ async fn harness() -> Harness {
             ),
             ("photos".to_owned(), service(backend.port(), None)),
         ]),
-        shares: vec![Share {
-            id: "s1".to_owned(),
-            emails: vec!["a@example.com".to_owned()],
-            services: vec!["docs".to_owned()],
-            providers: None,
-            valid_from: DateTime::<Utc>::MIN_UTC,
-            valid_until: DateTime::<Utc>::MAX_UTC,
-        }],
+        shares: vec![
+            Share {
+                id: "s1".to_owned(),
+                emails: vec!["a@example.com".to_owned()],
+                services: vec!["docs".to_owned()],
+                providers: None,
+                valid_from: DateTime::<Utc>::MIN_UTC,
+                valid_until: DateTime::<Utc>::MAX_UTC,
+            },
+            Share {
+                id: "s2".to_owned(),
+                emails: vec!["b@example.com".to_owned()],
+                services: vec!["photos".to_owned()],
+                providers: None,
+                valid_from: DateTime::<Utc>::MIN_UTC,
+                valid_until: DateTime::<Utc>::MAX_UTC,
+            },
+        ],
         session: key,
         oauth: OAuthConfig::from([
             (
@@ -185,6 +198,17 @@ async fn harness() -> Harness {
         ]),
         tls: tls.clone(),
     }));
+    let audited = Audited::default();
+    let record = |State(audited): State<Audited>, Json(batch): Json<Vec<AuditEntry>>| async move {
+        audited.lock().unwrap().extend(batch);
+        StatusCode::ACCEPTED
+    };
+    let audit = spawn(
+        Router::new()
+            .route("/audit", post(record))
+            .with_state(audited.clone()),
+    )
+    .await;
     let control = spawn(
         Router::new()
             .route("/config", get(serve_config))
@@ -194,6 +218,7 @@ async fn harness() -> Harness {
 
     let gateway = Gateway::start(
         format!("http://{control}/config").parse().unwrap(),
+        format!("http://{audit}/audit").parse().unwrap(),
         "token".to_owned(),
         Arc::new(DirectTransport),
     )
@@ -209,6 +234,7 @@ async fn harness() -> Harness {
         ca: tls.cert_pem,
         cookie: format!("app=1; {SESSION_COOKIE}={cookie}"),
         oidc,
+        audited,
     }
 }
 
@@ -314,6 +340,65 @@ async fn every_denial_is_the_same_404() {
     }
     assert_eq!(denials[0].0, StatusCode::NOT_FOUND);
     assert!(denials.iter().all(|denial| *denial == denials[0]));
+}
+
+#[tokio::test]
+async fn decisions_reach_the_audit_listener() {
+    let h = harness().await;
+    h.send(h.request("docs.share.test", "/echo", true)).await;
+    h.send(h.request("photos.share.test", "/", true)).await;
+    h.send(h.request("docs.share.test", "/", false)).await;
+    let seen = |h: &Harness| {
+        h.audited
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.decision, entry.share_id.clone(), entry.email.clone()))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..50 {
+        if seen(&h).len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let signed_in = Some("A@example.com".to_owned());
+    assert_eq!(
+        seen(&h),
+        [
+            (
+                AuditDecision::Serve,
+                Some("s1".to_owned()),
+                signed_in.clone()
+            ),
+            (AuditDecision::NotFound, None, signed_in),
+            (AuditDecision::Login, None, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_gateway_pages_carry_security_headers() {
+    let h = harness().await;
+    let page = h.send(h.request("auth.share.test", "/login", false)).await;
+    assert_eq!(page.headers()[CONTENT_SECURITY_POLICY], PAGE_CSP);
+    assert_eq!(page.headers()[X_FRAME_OPTIONS], "DENY");
+    let proxied = h.send(h.request("docs.share.test", "/echo", true)).await;
+    assert_eq!(proxied.status(), StatusCode::OK);
+    assert_eq!(proxied.headers().get(CONTENT_SECURITY_POLICY), None);
+}
+
+#[tokio::test]
+async fn the_auth_host_is_rate_limited_per_source_address() {
+    let h = harness().await;
+    for _ in 0..AUTH_REQUESTS_PER_MINUTE.get() {
+        let page = h.send(h.request("auth.share.test", "/login", false)).await;
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let limited = h.send(h.request("auth.share.test", "/login", false)).await;
+    assert_eq!(limited.status(), StatusCode::NOT_FOUND);
+    let proxied = h.send(h.request("docs.share.test", "/echo", true)).await;
+    assert_eq!(proxied.status(), StatusCode::OK);
 }
 
 #[tokio::test]
