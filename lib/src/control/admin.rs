@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
+};
 
 use axum::{
     Json, Router,
@@ -23,6 +26,7 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         .route("/api/shares/{id}", get(show).patch(patch).delete(revoke))
         .route("/api/services", get(services))
         .route("/api/audit", get(audit))
+        .route("/api/gateway", get(gateway))
         .route_layer(from_fn_with_state(control.clone(), push_after_mutation))
         .route_layer(from_fn_with_state(
             control.admin_token.clone(),
@@ -100,6 +104,14 @@ async fn revoke(State(control): Control, Path(id): Path<String>) -> Result<Json<
 
 async fn services(State(control): Control) -> Json<BTreeMap<String, Service>> {
     Json(control.config.load().services.clone())
+}
+
+async fn gateway(State(control): Control) -> Result<Json<serde_json::Value>, ApiError> {
+    let fetched = control.last_gateway_fetch.load(Ordering::Relaxed);
+    Ok(Json(serde_json::json!({
+        "config_version": control.store.config_version()?,
+        "last_fetch_at": (fetched > 0).then_some(fetched),
+    })))
 }
 
 async fn audit(

@@ -29,6 +29,7 @@ async fn config(
     State(control): State<Arc<ControlPlane>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    control.gateway_fetched();
     let etag = |version: u64| format!("\"{version}\"");
     let current = etag(control.store.config_version()?);
     if headers
@@ -40,7 +41,7 @@ async fn config(
     let payload = assemble(
         &control.config.load(),
         &control.store,
-        &control.tls,
+        &control.tls.load(),
         Utc::now().timestamp(),
     )?;
     Ok(([(ETAG, etag(payload.version))], Json(payload)).into_response())

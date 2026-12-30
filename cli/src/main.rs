@@ -16,9 +16,15 @@ use hyper::{
 };
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use lanshare::{
+    authz::TlsConfig,
     config::{self, Config, ConfigError},
     control::{ControlPlane, Listeners},
+    create_private_dir,
     gateway::Gateway,
+    infra::{
+        self,
+        certs::{Acme, LETS_ENCRYPT},
+    },
     store::{NewShare, SharePatch},
     transport::{DirectTransport, Socks5Transport, Transport},
 };
@@ -52,10 +58,16 @@ enum Commands {
             help = "Database and token directory [default: ~/.config/lanshare]"
         )]
         state_dir: Option<PathBuf>,
-        #[arg(long)]
-        tls_cert: PathBuf,
-        #[arg(long)]
-        tls_key: PathBuf,
+        #[arg(
+            long,
+            requires = "tls_key",
+            help = "Serve this certificate [default: obtain one over ACME using LANSHARE_DNS_TOKEN]"
+        )]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        #[arg(long, default_value = LETS_ENCRYPT)]
+        acme_directory: String,
         #[arg(long, default_value = "127.0.0.1:8443")]
         admin_listen: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:9443")]
@@ -175,14 +187,35 @@ async fn main() -> Result<()> {
             state_dir,
             tls_cert,
             tls_key,
+            acme_directory,
             admin_listen,
             gateway_listen,
             audit_listen,
             gateway_reload_url,
         } => {
             let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
-            let control =
-                ControlPlane::open(load_config(&config)?, &state_dir, &tls_cert, &tls_key)?;
+            create_private_dir(&state_dir)
+                .wrap_err_with(|| format!("cannot create {}", state_dir.display()))?;
+            let cfg = load_config(&config)?;
+            let (tls, acme) = match tls_cert.zip(tls_key) {
+                Some((cert, key)) => (
+                    TlsConfig {
+                        cert_pem: read(&cert)?,
+                        key_pem: read(&key)?,
+                    },
+                    None,
+                ),
+                None => {
+                    let acme = Acme::new(
+                        infra::dns_provider(dns_token()?),
+                        &cfg.share_domain,
+                        &acme_directory,
+                        &state_dir,
+                    );
+                    (acme.current(Utc::now()).await?, Some(acme))
+                }
+            };
+            let control = ControlPlane::open(cfg, &state_dir, tls)?;
             let served = control.serve(
                 Listeners {
                     admin: admin_listen,
@@ -191,6 +224,7 @@ async fn main() -> Result<()> {
                 },
                 &config,
                 gateway_reload_url,
+                acme,
             );
             tokio::select! {
                 served = served => served?,
@@ -235,6 +269,14 @@ async fn main() -> Result<()> {
     }
 }
 
+fn dns_token() -> Result<String> {
+    env::var("LANSHARE_DNS_TOKEN").wrap_err("LANSHARE_DNS_TOKEN is unset")
+}
+
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path).wrap_err_with(|| format!("cannot read {}", path.display()))
+}
+
 async fn shutdown() -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
@@ -264,7 +306,6 @@ fn load_config(file: &Path) -> Result<Config> {
 }
 
 async fn share(mut url: Url, cmd: ShareCommand) -> Result<()> {
-    let token = admin_token()?;
     let (method, body) = match cmd {
         ShareCommand::Create {
             emails,
@@ -321,7 +362,13 @@ async fn share(mut url: Url, cmd: ShareCommand) -> Result<()> {
             (Method::DELETE, String::new())
         }
     };
+    let response = admin(method, url, body).await?;
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
 
+async fn admin(method: Method, url: Url, body: String) -> Result<Value> {
+    let token = admin_token()?;
     let request = Request::builder()
         .method(method)
         .uri(url.as_str())
@@ -338,11 +385,7 @@ async fn share(mut url: Url, cmd: ShareCommand) -> Result<()> {
     if !status.is_success() {
         bail!("{status}: {}", String::from_utf8_lossy(&bytes));
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::from_slice::<Value>(&bytes)?)?
-    );
-    Ok(())
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn admin_token() -> Result<String> {

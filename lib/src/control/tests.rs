@@ -287,7 +287,7 @@ fn assembly_keeps_future_and_live_shares_only() {
     let revoked = store.create(new_share(&["docs"], 300), 0).unwrap();
     store.revoke(&revoked.id, 0).unwrap();
 
-    let payload = assemble(&control.config.load(), store, &control.tls, 100).unwrap();
+    let payload = assemble(&control.config.load(), store, &control.tls.load(), 100).unwrap();
     let ids: Vec<_> = payload.shares.iter().map(|share| &share.id).collect();
     assert_eq!(ids, [&future.id]);
     assert_eq!(payload.shares[0].emails, ["b@example.com"]);

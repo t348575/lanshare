@@ -4,12 +4,13 @@ mod audit;
 mod gateway;
 
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
-    io::{self, Write},
+    io,
     net::SocketAddr,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
@@ -35,16 +36,20 @@ pub use assemble::assemble;
 use crate::{
     authz::TlsConfig,
     config::{self, Config, immutable_fields_changed, watch::Watcher},
+    infra::certs::{Acme, needs_renewal},
     store::{ShareFilter, Store, StoreError},
+    write_private,
 };
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const RENEWAL_CHECK: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub struct ControlPlane {
     config: ArcSwap<Config>,
     changed: Notify,
     store: Arc<Store>,
-    tls: TlsConfig,
+    tls: ArcSwap<TlsConfig>,
+    last_gateway_fetch: AtomicI64,
     admin_token: Arc<str>,
     gateway_token: Arc<str>,
 }
@@ -72,43 +77,20 @@ impl ControlPlane {
             config: ArcSwap::from_pointee(config),
             changed: Notify::new(),
             store: Arc::new(store),
-            tls,
+            tls: ArcSwap::from_pointee(tls),
+            last_gateway_fetch: AtomicI64::new(0),
         })
     }
 
-    pub fn open(
-        config: Config,
-        state_dir: &Path,
-        tls_cert: &Path,
-        tls_key: &Path,
-    ) -> Result<Self, ControlError> {
-        let io = |path: &Path| {
-            let path = path.to_owned();
-            move |source| ControlError::Io { path, source }
-        };
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)
-            .map_err(io(state_dir))?;
-        let tls = TlsConfig {
-            cert_pem: fs::read_to_string(tls_cert).map_err(io(tls_cert))?,
-            key_pem: fs::read_to_string(tls_key).map_err(io(tls_key))?,
-        };
+    pub fn open(config: Config, state_dir: &Path, tls: TlsConfig) -> Result<Self, ControlError> {
         let control = Self::new(config, Store::open(&state_dir.join("lanshare.db"))?, tls)?;
         for (name, token) in [
             ("admin_token", &control.admin_token),
             ("gateway_token", &control.gateway_token),
         ] {
             let path = state_dir.join(name);
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut file| file.write_all(token.as_bytes()))
-                .map_err(io(&path))?;
+            write_private(&path, token.as_bytes())
+                .map_err(|source| ControlError::Io { path, source })?;
         }
         Ok(control)
     }
@@ -118,6 +100,7 @@ impl ControlPlane {
         listeners: Listeners,
         config_path: &Path,
         gateway_reload: Option<Uri>,
+        acme: Option<Acme>,
     ) -> io::Result<()> {
         let audit_queue = audit::spawn_writer(self.store.clone());
         let control = Arc::new(self);
@@ -126,6 +109,9 @@ impl ControlPlane {
         tokio::spawn(watcher.run(move |path| reloader.reload(path)));
         if let Some(url) = gateway_reload {
             tokio::spawn(control.clone().push_reloads(url));
+        }
+        if let Some(acme) = acme {
+            tokio::spawn(control.clone().renew_certificates(acme));
         }
         let admin = bind("admin", listeners.admin).await?;
         let gateway = bind("gateway config", listeners.gateway).await?;
@@ -191,6 +177,30 @@ impl ControlPlane {
             Err(error) => tracing::error!(%error, "config swapped but the version bump failed"),
         }
         self.changed.notify_one();
+    }
+
+    async fn renew_certificates(self: Arc<Self>, acme: Acme) {
+        loop {
+            tokio::time::sleep(RENEWAL_CHECK).await;
+            if !needs_renewal(&self.tls.load().cert_pem, Utc::now()) {
+                continue;
+            }
+            match acme.issue().await {
+                Ok(tls) => {
+                    self.tls.store(Arc::new(tls));
+                    if let Err(error) = self.store.bump_config_version() {
+                        tracing::error!(%error, "certificate renewed but the version bump failed");
+                    }
+                    self.changed.notify_one();
+                }
+                Err(error) => tracing::warn!(%error, "certificate renewal failed; retrying later"),
+            }
+        }
+    }
+
+    fn gateway_fetched(&self) {
+        self.last_gateway_fetch
+            .store(Utc::now().timestamp(), Ordering::Relaxed);
     }
 
     async fn push_reloads(self: Arc<Self>, url: Uri) {
