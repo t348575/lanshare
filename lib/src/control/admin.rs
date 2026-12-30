@@ -9,7 +9,7 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 
-use super::{ApiError, ControlPlane, require_token};
+use super::{ApiError, ControlPlane, push_after_mutation, require_token};
 use crate::{
     config::{Config, Service},
     store::{AuditEntry, AuditFilter, NewShare, Share, ShareFilter, SharePatch},
@@ -23,6 +23,7 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         .route("/api/shares/{id}", get(show).patch(patch).delete(revoke))
         .route("/api/services", get(services))
         .route("/api/audit", get(audit))
+        .route_layer(from_fn_with_state(control.clone(), push_after_mutation))
         .route_layer(from_fn_with_state(
             control.admin_token.clone(),
             require_token,
@@ -53,7 +54,11 @@ async fn create(
     State(control): Control,
     Json(new): Json<NewShare>,
 ) -> Result<Json<Share>, ApiError> {
-    known(&control.config, &new.services, new.providers.as_deref())?;
+    known(
+        &control.config.load(),
+        &new.services,
+        new.providers.as_deref(),
+    )?;
     Ok(Json(control.store.create(new, Utc::now().timestamp())?))
 }
 
@@ -67,7 +72,7 @@ async fn patch(
     Json(patch): Json<SharePatch>,
 ) -> Result<Json<Share>, ApiError> {
     known(
-        &control.config,
+        &control.config.load(),
         patch.services.as_deref().unwrap_or_default(),
         None,
     )?;
@@ -94,7 +99,7 @@ async fn revoke(State(control): Control, Path(id): Path<String>) -> Result<Json<
 }
 
 async fn services(State(control): Control) -> Json<BTreeMap<String, Service>> {
-    Json(control.config.services.clone())
+    Json(control.config.load().services.clone())
 }
 
 async fn audit(

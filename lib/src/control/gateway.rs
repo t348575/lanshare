@@ -38,7 +38,7 @@ async fn config(
         return Ok((StatusCode::NOT_MODIFIED, [(ETAG, current)]).into_response());
     }
     let payload = assemble(
-        &control.config,
+        &control.config.load(),
         &control.store,
         &control.tls,
         Utc::now().timestamp(),

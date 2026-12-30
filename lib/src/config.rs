@@ -1,3 +1,6 @@
+pub mod source;
+pub mod watch;
+
 use std::{
     collections::BTreeMap,
     fs,

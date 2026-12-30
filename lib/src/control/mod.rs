@@ -10,7 +10,10 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+
+use arc_swap::ArcSwap;
 
 use axum::{
     Json,
@@ -20,19 +23,26 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::Utc;
+use http_body_util::Empty;
+use hyper::{Method, Uri, body::Bytes};
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Notify};
 
 pub use assemble::assemble;
 
 use crate::{
     authz::TlsConfig,
-    config::Config,
-    store::{Store, StoreError},
+    config::{self, Config, immutable_fields_changed, watch::Watcher},
+    store::{ShareFilter, Store, StoreError},
 };
 
+const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct ControlPlane {
-    config: Config,
+    config: ArcSwap<Config>,
+    changed: Notify,
     store: Arc<Store>,
     tls: TlsConfig,
     admin_token: Arc<str>,
@@ -59,7 +69,8 @@ impl ControlPlane {
         Ok(Self {
             admin_token: URL_SAFE_NO_PAD.encode(admin).into(),
             gateway_token: URL_SAFE_NO_PAD.encode(gateway).into(),
-            config,
+            config: ArcSwap::from_pointee(config),
+            changed: Notify::new(),
             store: Arc::new(store),
             tls,
         })
@@ -102,9 +113,20 @@ impl ControlPlane {
         Ok(control)
     }
 
-    pub async fn serve(self, listeners: Listeners) -> io::Result<()> {
+    pub async fn serve(
+        self,
+        listeners: Listeners,
+        config_path: &Path,
+        gateway_reload: Option<Uri>,
+    ) -> io::Result<()> {
         let audit_queue = audit::spawn_writer(self.store.clone());
         let control = Arc::new(self);
+        let watcher = Watcher::new(config_path).map_err(io::Error::other)?;
+        let reloader = control.clone();
+        tokio::spawn(watcher.run(move |path| reloader.reload(path)));
+        if let Some(url) = gateway_reload {
+            tokio::spawn(control.clone().push_reloads(url));
+        }
         let admin = bind("admin", listeners.admin).await?;
         let gateway = bind("gateway config", listeners.gateway).await?;
         let audit = bind("audit ingest", listeners.audit).await?;
@@ -115,6 +137,91 @@ impl ControlPlane {
         )?;
         Ok(())
     }
+
+    pub fn reload(&self, path: &Path) {
+        let candidate = match config::load(path) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                if let config::ConfigError::Invalid { errors, .. } = &error {
+                    for problem in errors {
+                        tracing::warn!(%problem, "invalid config");
+                    }
+                }
+                return tracing::warn!(%error, "config reload rejected; keeping previous");
+            }
+        };
+        let running = self.config.load_full();
+        if *running == candidate {
+            return;
+        }
+        if let Some(field) = immutable_fields_changed(&running, &candidate) {
+            return tracing::warn!(
+                field,
+                "config reload rejected: changing this needs a restart"
+            );
+        }
+        let names = |from: &Config, to: &Config| -> Vec<String> {
+            from.services
+                .keys()
+                .filter(|name| !to.services.contains_key(*name))
+                .cloned()
+                .collect()
+        };
+        let (added, removed) = (names(&candidate, &running), names(&running, &candidate));
+        let live = ShareFilter {
+            email: None,
+            live_at: Some(Utc::now().timestamp()),
+        };
+        for share in self.store.list(live).unwrap_or_default() {
+            for service in share
+                .services
+                .iter()
+                .filter(|name| !candidate.services.contains_key(*name))
+            {
+                tracing::warn!(
+                    share = share.id,
+                    service,
+                    "live share names a service that no longer exists"
+                );
+            }
+        }
+        self.config.store(Arc::new(candidate));
+        match self.store.bump_config_version() {
+            Ok(version) => tracing::info!(version, ?added, ?removed, "config reloaded"),
+            Err(error) => tracing::error!(%error, "config swapped but the version bump failed"),
+        }
+        self.changed.notify_one();
+    }
+
+    async fn push_reloads(self: Arc<Self>, url: Uri) {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+        loop {
+            self.changed.notified().await;
+            let mut request = hyper::Request::new(Empty::new());
+            *request.method_mut() = Method::POST;
+            *request.uri_mut() = url.clone();
+            match tokio::time::timeout(PUSH_TIMEOUT, client.request(request)).await {
+                Ok(Ok(response)) => tracing::debug!(status = %response.status(), "reload pushed"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "reload push failed; the gateway poll will catch up")
+                }
+                Err(_) => tracing::warn!("reload push timed out; the gateway poll will catch up"),
+            }
+        }
+    }
+}
+
+async fn push_after_mutation(
+    State(control): State<Arc<ControlPlane>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mutation = request.method() != Method::GET;
+    let response = next.run(request).await;
+    if mutation && response.status().is_success() {
+        control.changed.notify_one();
+    }
+    response
 }
 
 async fn bind(name: &str, addr: SocketAddr) -> io::Result<TcpListener> {

@@ -287,9 +287,97 @@ fn assembly_keeps_future_and_live_shares_only() {
     let revoked = store.create(new_share(&["docs"], 300), 0).unwrap();
     store.revoke(&revoked.id, 0).unwrap();
 
-    let payload = assemble(&control.config, store, &control.tls, 100).unwrap();
+    let payload = assemble(&control.config.load(), store, &control.tls, 100).unwrap();
     let ids: Vec<_> = payload.shares.iter().map(|share| &share.id).collect();
     assert_eq!(ids, [&future.id]);
     assert_eq!(payload.shares[0].emails, ["b@example.com"]);
     assert_eq!(payload.auth_subdomain, "auth");
+}
+
+#[tokio::test]
+async fn http_source_fetches_then_honours_the_etag() {
+    let control = control();
+    let token = control.gateway_token.to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/gateway/config",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, gateway::router(control)).await });
+
+    let source = crate::config::source::HttpSource::new(url.parse().unwrap(), token);
+    let config = source.fetch(None).await.unwrap().unwrap();
+    assert!(source.fetch(Some(config.version)).await.unwrap().is_none());
+}
+
+fn config_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("lanshare-{name}-{}.toml", std::process::id()));
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn reload_swaps_valid_changes_and_keeps_the_rest() {
+    let path = config_file("reload", CONFIG);
+    let control = control();
+    let version = || control.store.config_version().unwrap();
+
+    control.reload(&path);
+    assert_eq!(version(), 0, "an identical file is a no-op");
+
+    let photos =
+        format!("{CONFIG}\n[services.photos]\nbackend_host = \"10.0.0.2\"\nbackend_port = 80\n");
+    std::fs::write(&path, &photos).unwrap();
+    control.reload(&path);
+    assert_eq!(version(), 1);
+    assert!(control.config.load().services.contains_key("photos"));
+
+    for broken in [
+        "share_domain = ".to_owned(),
+        photos.replace("share.example.net", "elsewhere.example.net"),
+        photos.replace("backend_port = 80", "backend_port = 0"),
+    ] {
+        std::fs::write(&path, broken).unwrap();
+        control.reload(&path);
+        assert_eq!(version(), 1);
+        assert!(control.config.load().services.contains_key("photos"));
+    }
+
+    std::fs::write(&path, CONFIG).unwrap();
+    control.reload(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(version(), 2);
+    assert!(!control.config.load().services.contains_key("photos"));
+}
+
+#[tokio::test]
+async fn admin_mutations_push_a_reload_to_the_gateway() {
+    let pushes = Arc::new(tokio::sync::Notify::new());
+    let fixture = axum::Router::new().route(
+        "/internal/reload",
+        axum::routing::post({
+            let pushes = pushes.clone();
+            move || async move { pushes.notify_one() }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/internal/reload", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fixture).await });
+
+    let control = control();
+    tokio::spawn(control.clone().push_reloads(url.parse().unwrap()));
+    let token = format!("Bearer {}", control.admin_token);
+    let router = admin::router(control.clone());
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/api/shares",
+        &[("authorization", &token)],
+        Some(serde_json::to_value(new_share(&["docs"], 300)).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), pushes.notified())
+        .await
+        .unwrap();
 }

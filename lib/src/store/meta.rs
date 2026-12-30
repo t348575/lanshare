@@ -34,6 +34,10 @@ impl Store {
         )?)
     }
 
+    pub fn bump_config_version(&self) -> Result<u64, StoreError> {
+        bump_config_version(&self.conn())
+    }
+
     pub fn config_version(&self) -> Result<u64, StoreError> {
         Ok(self.conn().query_row(
             "SELECT value FROM meta WHERE key = 'config_version'",

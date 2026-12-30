@@ -1,22 +1,37 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
+pub const STATE_TTL_SECS: i64 = 10 * 60;
+const STATE_LEEWAY: TimeDelta = TimeDelta::seconds(60);
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct SessionKey {
-    #[serde(serialize_with = "base64url")]
+    #[serde(with = "base64url")]
     pub key: [u8; 32],
     #[serde(rename = "key_version")]
     pub version: u32,
 }
 
-fn base64url<S: serde::Serializer>(key: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&URL_SAFE_NO_PAD.encode(key))
+mod base64url {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(key: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(key))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        URL_SAFE_NO_PAD
+            .decode(String::deserialize(deserializer)?)
+            .ok()
+            .and_then(|key| key.try_into().ok())
+            .ok_or_else(|| D::Error::custom("session key must be 32 base64url bytes"))
+    }
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -75,7 +90,7 @@ pub fn verify_state(
     token: &str,
     now: DateTime<Utc>,
 ) -> Result<StateClaims, SessionError> {
-    verify_token(k, TokenKind::OAuthState, token, now)
+    verify_token(k, TokenKind::OAuthState, token, now - STATE_LEEWAY)
 }
 
 #[derive(Serialize)]

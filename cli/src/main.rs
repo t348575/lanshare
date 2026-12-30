@@ -2,6 +2,7 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::{DateTime, Utc};
@@ -15,11 +16,14 @@ use hyper::{
 };
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use lanshare::{
-    config::{self, Config, ConfigError},
+    config::{self, Config, ConfigError, source::HttpSource},
     control::{ControlPlane, Listeners},
+    gateway::Gateway,
     store::{NewShare, SharePatch},
+    transport::{DirectTransport, Socks5Transport, Transport},
 };
 use serde_json::Value;
+use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
@@ -55,6 +59,29 @@ enum Commands {
         gateway_listen: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:9444")]
         audit_listen: SocketAddr,
+        #[arg(
+            long,
+            help = "Gateway /internal/reload URL to push changes to [default: rely on its poll]"
+        )]
+        gateway_reload_url: Option<hyper::Uri>,
+    },
+    #[command(about = "Run the public gateway; token from LANSHARE_GATEWAY_TOKEN")]
+    Serve {
+        #[arg(long, default_value = "http://127.0.0.1:9443/api/gateway/config")]
+        config_url: hyper::Uri,
+        #[arg(long, default_value = "0.0.0.0:443")]
+        listen: SocketAddr,
+        #[arg(
+            long,
+            default_value = "127.0.0.1:8080",
+            help = "Loopback-only reload and status listener"
+        )]
+        internal_listen: SocketAddr,
+        #[arg(
+            long,
+            help = "Dial backends through this SOCKS5 proxy [default: direct]"
+        )]
+        socks5: Option<SocketAddr>,
     },
     #[command(about = "Manage shares through the admin API")]
     Share {
@@ -144,17 +171,46 @@ async fn main() -> Result<()> {
             admin_listen,
             gateway_listen,
             audit_listen,
+            gateway_reload_url,
         } => {
             let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
             let control =
                 ControlPlane::open(load_config(&config)?, &state_dir, &tls_cert, &tls_key)?;
             control
-                .serve(Listeners {
-                    admin: admin_listen,
-                    gateway: gateway_listen,
-                    audit: audit_listen,
-                })
+                .serve(
+                    Listeners {
+                        admin: admin_listen,
+                        gateway: gateway_listen,
+                        audit: audit_listen,
+                    },
+                    &config,
+                    gateway_reload_url,
+                )
                 .await?;
+            Ok(())
+        }
+        Commands::Serve {
+            config_url,
+            listen,
+            internal_listen,
+            socks5,
+        } => {
+            let token =
+                env::var("LANSHARE_GATEWAY_TOKEN").wrap_err("LANSHARE_GATEWAY_TOKEN is unset")?;
+            let transport: Arc<dyn Transport> = match socks5 {
+                Some(proxy) => Arc::new(Socks5Transport { proxy }),
+                None => Arc::new(DirectTransport),
+            };
+            let gateway = Gateway::start(HttpSource::new(config_url, token), transport).await?;
+            let internal = tokio::spawn(
+                gateway
+                    .clone()
+                    .serve_internal(TcpListener::bind(internal_listen).await?),
+            );
+            tokio::select! {
+                served = gateway.serve(TcpListener::bind(listen).await?) => served?,
+                internal = internal => internal??,
+            }
             Ok(())
         }
         Commands::Share { admin_url, cmd } => share(admin_url, cmd).await,

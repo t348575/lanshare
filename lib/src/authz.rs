@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::config::{OAuthConfig, Service};
 use crate::session::SessionKey;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct GatewayConfig {
     pub version: u64,
     pub share_domain: String,
@@ -18,13 +19,13 @@ pub struct GatewayConfig {
     pub tls: TlsConfig,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TlsConfig {
     pub cert_pem: String,
     pub key_pem: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     pub id: String,
     pub emails: Vec<String>,
@@ -101,7 +102,35 @@ fn grants(share: &Share, identity: &Identity, service: &str, now: DateTime<Utc>)
         && now < share.valid_until
 }
 
-fn service_for_host<'a>(cfg: &'a GatewayConfig, host: &str) -> Option<(&'a str, &'a Service)> {
+pub fn landing(
+    cfg: &GatewayConfig,
+    rd: &str,
+    identity: &Identity,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let reachable = |name: &str| {
+        cfg.shares
+            .iter()
+            .any(|share| grants(share, identity, name, now))
+    };
+    Url::parse(rd)
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .filter(|url| {
+            url.host_str()
+                .and_then(|host| service_for_host(cfg, host))
+                .is_some_and(|(name, _)| reachable(name))
+        })
+        .map(Into::into)
+        .or_else(|| {
+            cfg.services
+                .keys()
+                .find(|name| reachable(name))
+                .map(|name| format!("https://{name}.{}/", cfg.share_domain))
+        })
+}
+
+pub fn subdomain(cfg: &GatewayConfig, host: &str) -> Option<String> {
     let host = match host.rsplit_once(':') {
         Some((name, port)) => port.parse::<u16>().ok().map(|_| name)?,
         None => host,
@@ -111,9 +140,16 @@ fn service_for_host<'a>(cfg: &'a GatewayConfig, host: &str) -> Option<(&'a str, 
         .share_domain
         .strip_suffix('.')
         .unwrap_or(&cfg.share_domain);
-    let label = host.strip_suffix(share_domain)?.strip_suffix('.')?;
+    Some(
+        host.strip_suffix(share_domain)?
+            .strip_suffix('.')?
+            .to_owned(),
+    )
+}
+
+fn service_for_host<'a>(cfg: &'a GatewayConfig, host: &str) -> Option<(&'a str, &'a Service)> {
     cfg.services
-        .get_key_value(label)
+        .get_key_value(subdomain(cfg, host)?.as_str())
         .map(|(name, service)| (name.as_str(), service))
 }
 
@@ -404,5 +440,43 @@ mod tests {
         assert_eq!(decide(&config(vec![share()])), docs());
         assert_eq!(decide(&config(vec![])), Decision::NotFound);
         assert_eq!(decide(&config(vec![share()])), docs());
+    }
+
+    #[test]
+    fn landing_keeps_a_reachable_rd_and_otherwise_falls_back() {
+        let cfg = config(vec![share()]);
+        let guest = who("someone@example.com", "google");
+        let now = at(NOON);
+        let cases = [
+            (
+                "https://docs.share.example.net/a?b=c",
+                Some("https://docs.share.example.net/a?b=c"),
+            ),
+            (
+                "https://photos.share.example.net/",
+                Some("https://docs.share.example.net/"),
+            ),
+            (
+                "http://docs.share.example.net/",
+                Some("https://docs.share.example.net/"),
+            ),
+            (
+                "https://evil.example.com/",
+                Some("https://docs.share.example.net/"),
+            ),
+            ("", Some("https://docs.share.example.net/")),
+        ];
+        for (rd, expected) in cases {
+            assert_eq!(
+                landing(&cfg, rd, &guest, now).as_deref(),
+                expected,
+                "{rd:?}"
+            );
+        }
+        let stranger = who("stranger@example.com", "google");
+        assert_eq!(
+            landing(&cfg, "https://docs.share.example.net/", &stranger, now),
+            None
+        );
     }
 }
