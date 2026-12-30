@@ -1,20 +1,56 @@
 # Gateway image
 
+The gateway runs on any Docker host with a public IP address. lanshare does not
+start it for you.
+
+## Run it
+
+Build the image on the host, or build it elsewhere and push it to a registry:
+
 ```sh
 docker build -f docker/Dockerfile -t lanshare .
-docker run --rm \
-  --read-only --tmpfs /var/lib/tailscale:uid=10001,mode=0700 \
-  --cap-drop ALL \
-  -e MESH_AUTHKEY=... \
-  -e LANSHARE_GATEWAY_TOKEN=... \
-  -e LANSHARE_CONFIG_URL=http://<control-plane>:9443/api/gateway/config \
-  -e LANSHARE_AUDIT_URL=http://<control-plane>:9444/api/gateway/audit \
-  -p 8443:443 lanshare
 ```
+
+Put the settings in `gateway.env`, mode 0600:
+
+```sh
+MESH_AUTHKEY=...
+LANSHARE_GATEWAY_TOKEN=...
+LANSHARE_CONFIG_URL=http://<control-plane>:9443/api/gateway/config
+LANSHARE_AUDIT_URL=http://<control-plane>:9444/api/gateway/audit
+```
+
+`<control-plane>` is the control plane's mesh address. Start `lanshare control`
+with `--gateway-listen` and `--audit-listen` on that address, because both default
+to loopback.
+
+```sh
+docker run -d --name lanshare-gw --restart unless-stopped \
+  --read-only --tmpfs /var/lib/tailscale:uid=10001,mode=0700 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --log-opt max-size=10m --log-opt max-file=5 \
+  --env-file gateway.env \
+  -p 443:443 lanshare
+```
+
+Set two DNS records, both unproxied:
+
+| name | type | value |
+|---|---|---|
+| `gw.<share-domain>` | A | the host's public address |
+| `*.<share-domain>` | CNAME | `gw.<share-domain>` |
+
+Open only port 443 to the internet, and give a cloud host no role. Apply the mesh
+access rules in design §14.2 before the first start.
+
+Stop it with `docker stop lanshare-gw`. That cuts off every guest at once and
+leaves the shares in place.
+
+## Settings
 
 | variable | required | default |
 |---|---|---|
-| `MESH_AUTHKEY` | yes: ephemeral, pre-authorized, tagged `tag:lanshare-gw` | |
+| `MESH_AUTHKEY` | yes: reusable, ephemeral, pre-authorized, tagged `tag:lanshare-gw` | |
 | `LANSHARE_GATEWAY_TOKEN` | yes: the control plane's `gateway_token` | |
 | `LANSHARE_CONFIG_URL` | yes: reached through the mesh | |
 | `LANSHARE_AUDIT_URL` | yes: reached through the mesh | |
@@ -28,11 +64,14 @@ The gateway runs as uid 10001 and binds 443. Docker allows that because it sets
 namespace. Other runtimes may need that sysctl set explicitly.
 
 Mesh state is in memory (`--state=mem:`). The auth key is ephemeral, so a
-restarted container joins as a new node and the old one is removed. The tmpfs
+restarted container joins as a new node and the old one is removed. Every restart
+uses the auth key again, so it must be reusable, and a restart after it expires
+fails. Replace the key in `gateway.env` before then and recreate the container. The tmpfs
 only holds the daemon's socket and caches.
 
 The gateway exits when the SOCKS5 port stops accepting connections for about
-five seconds, and it exits immediately on `SIGTERM`.
+five seconds, and it exits immediately on `SIGTERM`. The restart policy brings it
+back after the first.
 
 ## Swapping the mesh
 
@@ -46,3 +85,8 @@ five seconds, and it exits immediately on `SIGTERM`.
 
 `grep -ri tailscale lib/ cli/` should print nothing. Anything it finds is a mesh
 dependency that has leaked out of this directory.
+
+`/var/lib/tailscale` and `/tmp` are declared as `VOLUME`s, and the image owns
+`/var/lib/tailscale` as uid 10001. With a read-only root filesystem, a runtime
+that mounts an empty volume there copies that ownership in, so the gateway user
+can write its mesh state.
