@@ -1,0 +1,51 @@
+# Example lanshare operator config. See docs/design.md §10, §21.
+# Validated by `lanshare config check` (lib/src/config.rs).
+
+share_domain = "share.example.net"
+
+# optional; the two reserved labels of §8. Default to "auth" and "gw".
+# Startup-only: changing either needs a restart, and auth_subdomain also needs
+# the redirect URI re-registered with every provider.
+auth_subdomain    = "auth"
+gateway_subdomain = "gw"
+
+# optional; when set, no service may name a backend outside it (§10.3)
+allowed_backends = ["10.0.0.1/32"]
+
+# optional; share_domain must not equal or sit beneath any of these
+internal_domains = ["internal.example.net"]
+
+[control_plane]
+url = "http://control.internal.example.net:8080"
+
+[oauth.google]
+type          = "oidc"
+display_name  = "Google"
+issuer        = "https://accounts.google.com"
+client_id     = "..."
+client_secret = "..."
+
+[oauth.work]
+type          = "oidc"
+display_name  = "Company SSO"
+issuer        = "https://login.example.net"
+client_id     = "..."
+client_secret = "..."
+
+[oauth.github]
+type          = "github"
+display_name  = "GitHub"
+client_id     = "..."
+client_secret = "..."
+
+[services.docs]
+backend_host  = "10.0.0.1"
+backend_port  = 443
+tls           = true
+host_override = "docs.internal.example.net"
+
+[services.photos]
+backend_host  = "10.0.0.1"
+backend_port  = 443
+tls           = true
+host_override = "photos.internal.example.net"

@@ -1,0 +1,14 @@
+[package]
+name = "lanshare-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "lanshare"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.6", features = ["derive"] }
+color-eyre = "0.6"
+lanshare.workspace = true
+tracing-subscriber.workspace = true
