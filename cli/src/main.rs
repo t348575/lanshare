@@ -16,14 +16,17 @@ use hyper::{
 };
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use lanshare::{
-    config::{self, Config, ConfigError, source::HttpSource},
+    config::{self, Config, ConfigError},
     control::{ControlPlane, Listeners},
     gateway::Gateway,
     store::{NewShare, SharePatch},
     transport::{DirectTransport, Socks5Transport, Transport},
 };
 use serde_json::Value;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
@@ -67,7 +70,11 @@ enum Commands {
     },
     #[command(about = "Run the public gateway; token from LANSHARE_GATEWAY_TOKEN")]
     Serve {
-        #[arg(long, default_value = "http://127.0.0.1:9443/api/gateway/config")]
+        #[arg(
+            long,
+            env = "LANSHARE_CONFIG_URL",
+            default_value = "http://127.0.0.1:9443/api/gateway/config"
+        )]
         config_url: hyper::Uri,
         #[arg(long, default_value = "0.0.0.0:443")]
         listen: SocketAddr,
@@ -176,17 +183,19 @@ async fn main() -> Result<()> {
             let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
             let control =
                 ControlPlane::open(load_config(&config)?, &state_dir, &tls_cert, &tls_key)?;
-            control
-                .serve(
-                    Listeners {
-                        admin: admin_listen,
-                        gateway: gateway_listen,
-                        audit: audit_listen,
-                    },
-                    &config,
-                    gateway_reload_url,
-                )
-                .await?;
+            let served = control.serve(
+                Listeners {
+                    admin: admin_listen,
+                    gateway: gateway_listen,
+                    audit: audit_listen,
+                },
+                &config,
+                gateway_reload_url,
+            );
+            tokio::select! {
+                served = served => served?,
+                stopped = shutdown() => stopped?,
+            }
             Ok(())
         }
         Commands::Serve {
@@ -197,11 +206,18 @@ async fn main() -> Result<()> {
         } => {
             let token =
                 env::var("LANSHARE_GATEWAY_TOKEN").wrap_err("LANSHARE_GATEWAY_TOKEN is unset")?;
-            let transport: Arc<dyn Transport> = match socks5 {
-                Some(proxy) => Arc::new(Socks5Transport { proxy }),
+            let socks = socks5.map(|proxy| Arc::new(Socks5Transport { proxy }));
+            let transport: Arc<dyn Transport> = match &socks {
+                Some(socks) => socks.clone(),
                 None => Arc::new(DirectTransport),
             };
-            let gateway = Gateway::start(HttpSource::new(config_url, token), transport).await?;
+            let gateway = Gateway::start(config_url, token, transport).await?;
+            let proxy_gone = async {
+                match &socks {
+                    Some(socks) => socks.until_unreachable().await,
+                    None => std::future::pending().await,
+                }
+            };
             let internal = tokio::spawn(
                 gateway
                     .clone()
@@ -210,11 +226,22 @@ async fn main() -> Result<()> {
             tokio::select! {
                 served = gateway.serve(TcpListener::bind(listen).await?) => served?,
                 internal = internal => internal??,
+                () = proxy_gone => bail!("the SOCKS5 proxy stopped accepting connections"),
+                stopped = shutdown() => stopped?,
             }
             Ok(())
         }
         Commands::Share { admin_url, cmd } => share(admin_url, cmd).await,
     }
+}
+
+async fn shutdown() -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+    }
+    Ok(())
 }
 
 fn load_config(file: &Path) -> Result<Config> {

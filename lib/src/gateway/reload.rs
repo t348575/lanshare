@@ -37,7 +37,7 @@ async fn reload(State(gateway): State<Arc<Gateway>>) -> StatusCode {
 async fn status(State(gateway): State<Arc<Gateway>>) -> Json<Value> {
     let last = gateway.last_request.load(Ordering::Relaxed);
     Json(json!({
-        "last_request_at": (last > 0).then(|| DateTime::from_timestamp(last, 0)).flatten(),
+        "last_request_at": DateTime::from_timestamp(last, 0).filter(|_| last > 0),
         "active_connections": gateway.active.load(Ordering::Relaxed),
         "config_version": gateway.state.load().config.version,
     }))

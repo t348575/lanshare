@@ -1,34 +1,37 @@
-use std::time::Duration;
+use std::{io, sync::Arc, time::Duration};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::{
     Request, StatusCode, Uri,
     body::Bytes,
-    header::{AUTHORIZATION, IF_NONE_MATCH},
+    client::conn::http1,
+    header::{AUTHORIZATION, HOST, IF_NONE_MATCH},
 };
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
+use hyper_util::rt::TokioIo;
 
-use crate::authz::GatewayConfig;
+use crate::{authz::GatewayConfig, transport::Transport};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct HttpSource {
-    url: Uri,
+    host: String,
+    port: u16,
+    authority: String,
+    path: String,
     token: String,
-    client: Client<HttpConnector, Empty<Bytes>>,
+    transport: Arc<dyn Transport>,
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum SourceError {
-    #[error("request failed: {0}")]
-    Request(#[from] hyper_util::client::legacy::Error),
-    #[error("reading response: {0}")]
-    Body(#[from] hyper::Error),
+    #[error("config URL must be http://host[:port]/path; the mesh encrypts it")]
+    Url,
+    #[error("dialing the control plane: {0}")]
+    Dial(#[from] io::Error),
+    #[error("talking to the control plane: {0}")]
+    Http(#[from] hyper::Error),
     #[error("building request: {0}")]
-    Http(#[from] hyper::http::Error),
+    Request(#[from] hyper::http::Error),
     #[error("control plane answered {0}")]
     Status(StatusCode),
     #[error("unreadable payload: {0}")]
@@ -38,12 +41,25 @@ pub enum SourceError {
 }
 
 impl HttpSource {
-    pub fn new(url: Uri, token: String) -> Self {
-        Self {
-            url,
+    pub fn new(
+        url: Uri,
+        token: String,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self, SourceError> {
+        let (Some("http"), Some(authority)) = (url.scheme_str(), url.authority()) else {
+            return Err(SourceError::Url);
+        };
+        Ok(Self {
+            host: authority.host().to_owned(),
+            port: authority.port_u16().unwrap_or(80),
+            authority: authority.to_string(),
+            path: url
+                .path_and_query()
+                .map_or("/", |path| path.as_str())
+                .to_owned(),
             token,
-            client: Client::builder(TokioExecutor::new()).build_http(),
-        }
+            transport,
+        })
     }
 
     pub async fn fetch(&self, running: Option<u64>) -> Result<Option<GatewayConfig>, SourceError> {
@@ -53,12 +69,18 @@ impl HttpSource {
     }
 
     async fn fetch_now(&self, running: Option<u64>) -> Result<Option<GatewayConfig>, SourceError> {
-        let mut request =
-            Request::get(&self.url).header(AUTHORIZATION, format!("Bearer {}", self.token));
+        let stream = self.transport.dial(&self.host, self.port).await?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let mut request = Request::get(&self.path)
+            .header(HOST, &self.authority)
+            .header(AUTHORIZATION, format!("Bearer {}", self.token));
         if let Some(version) = running {
             request = request.header(IF_NONE_MATCH, format!("\"{version}\""));
         }
-        let response = self.client.request(request.body(Empty::new())?).await?;
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new())?)
+            .await?;
         match response.status() {
             StatusCode::NOT_MODIFIED => Ok(None),
             StatusCode::OK => {

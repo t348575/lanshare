@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use http_body_util::{Either, Full};
 use hyper::{
-    HeaderMap, Request, Response, StatusCode,
+    HeaderMap, Request, Response, StatusCode, Uri,
     body::{Bytes, Incoming},
     header::{CONTENT_TYPE, COOKIE, HOST, HeaderValue, LOCATION},
     server::conn::http1,
@@ -95,9 +95,11 @@ impl RuntimeState {
 
 impl Gateway {
     pub async fn start(
-        source: HttpSource,
+        config_url: Uri,
+        token: String,
         transport: Arc<dyn Transport>,
     ) -> Result<Arc<Self>, GatewayError> {
+        let source = HttpSource::new(config_url, token, transport.clone())?;
         let mut attempt = 0;
         let config = loop {
             attempt += 1;

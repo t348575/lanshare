@@ -192,13 +192,13 @@ async fn harness() -> Harness {
     )
     .await;
 
-    let source = HttpSource::new(
+    let gateway = Gateway::start(
         format!("http://{control}/config").parse().unwrap(),
         "token".to_owned(),
-    );
-    let gateway = Gateway::start(source, Arc::new(DirectTransport))
-        .await
-        .unwrap();
+        Arc::new(DirectTransport),
+    )
+    .await
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(gateway.clone().serve(listener));

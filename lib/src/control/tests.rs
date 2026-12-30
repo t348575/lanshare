@@ -305,20 +305,20 @@ async fn http_source_fetches_then_honours_the_etag() {
     );
     tokio::spawn(async move { axum::serve(listener, gateway::router(control)).await });
 
-    let source = crate::config::source::HttpSource::new(url.parse().unwrap(), token);
+    let source = crate::config::source::HttpSource::new(
+        url.parse().unwrap(),
+        token,
+        Arc::new(crate::transport::DirectTransport),
+    )
+    .unwrap();
     let config = source.fetch(None).await.unwrap().unwrap();
     assert!(source.fetch(Some(config.version)).await.unwrap().is_none());
 }
 
-fn config_file(name: &str, contents: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("lanshare-{name}-{}.toml", std::process::id()));
-    std::fs::write(&path, contents).unwrap();
-    path
-}
-
 #[test]
 fn reload_swaps_valid_changes_and_keeps_the_rest() {
-    let path = config_file("reload", CONFIG);
+    let path = std::env::temp_dir().join(format!("lanshare-reload-{}.toml", std::process::id()));
+    std::fs::write(&path, CONFIG).unwrap();
     let control = control();
     let version = || control.store.config_version().unwrap();
 

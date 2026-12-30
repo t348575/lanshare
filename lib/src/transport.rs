@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr, pin::Pin};
+use std::{io, net::SocketAddr, pin::Pin, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
@@ -26,8 +26,24 @@ impl Transport for DirectTransport {
     }
 }
 
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const PROBE_FAILURES: u32 = 5;
+
 pub struct Socks5Transport {
     pub proxy: SocketAddr,
+}
+
+impl Socks5Transport {
+    pub async fn until_unreachable(&self) {
+        let mut failures = 0;
+        while failures < PROBE_FAILURES {
+            tokio::time::sleep(PROBE_INTERVAL).await;
+            failures = match TcpStream::connect(self.proxy).await {
+                Ok(_) => 0,
+                Err(_) => failures + 1,
+            };
+        }
+    }
 }
 
 #[async_trait]
@@ -37,5 +53,22 @@ impl Transport for Socks5Transport {
             .await
             .map_err(io::Error::other)?;
         Ok(Box::pin(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vanished_proxy_is_noticed_and_a_live_one_is_not() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = Socks5Transport {
+            proxy: listener.local_addr().unwrap(),
+        };
+        let live = tokio::time::timeout(Duration::from_secs(30), socks.until_unreachable()).await;
+        assert!(live.is_err());
+        drop(listener);
+        socks.until_unreachable().await;
     }
 }
