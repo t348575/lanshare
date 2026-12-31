@@ -38,7 +38,7 @@ use assemble::{Addresses, dialable};
 use crate::{
     authz::TlsConfig,
     config::{self, Config, immutable_fields_changed, watch::Watcher},
-    infra::certs::{Acme, needs_renewal},
+    infra::certs::Acme,
     store::{ShareFilter, Store, StoreError},
     write_private,
 };
@@ -261,7 +261,7 @@ impl ControlPlane {
     async fn renew_certificates(self: Arc<Self>, acme: Acme) {
         loop {
             tokio::time::sleep(RENEWAL_CHECK).await;
-            if !needs_renewal(&self.tls.load().cert_pem, Utc::now()) {
+            if !acme.renewal_due(&self.tls.load().cert_pem, Utc::now()) {
                 continue;
             }
             match acme.issue().await {

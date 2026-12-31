@@ -10,6 +10,7 @@ use instant_acme::{
     OrderStatus, RetryPolicy,
 };
 use rustls::crypto::aws_lc_rs;
+use x509_parser::extensions::GeneralName;
 
 use super::dns::{DnsError, DnsProvider, Record, RecordKind};
 use crate::{authz::TlsConfig, write_private};
@@ -43,14 +44,27 @@ pub enum CertError {
     Order(OrderStatus),
 }
 
-pub fn needs_renewal(cert_pem: &str, now: DateTime<Utc>) -> bool {
+fn needs_renewal(cert_pem: &str, domain: &str, now: DateTime<Utc>) -> bool {
     let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()) else {
         return true;
     };
     let Ok(cert) = pem.parse_x509() else {
         return true;
     };
-    cert.validity().not_after.timestamp() - now.timestamp() < RENEW_BEFORE.num_seconds()
+    let wildcard = format!("*.{domain}");
+    let covers_domain = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .is_some_and(|names| {
+            names
+                .value
+                .general_names
+                .iter()
+                .any(|name| matches!(name, GeneralName::DNSName(name) if *name == wildcard))
+        });
+    !covers_domain
+        || cert.validity().not_after.timestamp() - now.timestamp() < RENEW_BEFORE.num_seconds()
 }
 
 impl Acme {
@@ -68,11 +82,15 @@ impl Acme {
         let saved = fs::read_to_string(self.path("tls_cert.pem"))
             .and_then(|cert_pem| Ok((cert_pem, fs::read_to_string(self.path("tls_key.pem"))?)));
         match saved {
-            Ok((cert_pem, key_pem)) if !needs_renewal(&cert_pem, now) => {
+            Ok((cert_pem, key_pem)) if !self.renewal_due(&cert_pem, now) => {
                 Ok(TlsConfig { cert_pem, key_pem })
             }
             _ => self.issue().await,
         }
+    }
+
+    pub fn renewal_due(&self, cert_pem: &str, now: DateTime<Utc>) -> bool {
+        needs_renewal(cert_pem, &self.domain, now)
     }
 
     pub async fn issue(&self) -> Result<TlsConfig, CertError> {
@@ -164,15 +182,20 @@ mod tests {
     }
 
     #[test]
-    fn renewal_is_due_within_thirty_days_of_expiry() {
+    fn renewal_is_due_near_expiry_or_for_another_domain() {
         let mut params = rcgen::CertificateParams::new(vec!["*.share.test".to_owned()]).unwrap();
         params.not_after = rcgen::date_time_ymd(2027, 3, 1);
         let key = rcgen::KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
 
         let at = |date: &str| format!("{date}T00:00:00Z").parse().unwrap();
-        assert!(!needs_renewal(&pem, at("2027-01-01")));
-        assert!(needs_renewal(&pem, at("2027-02-15")));
-        assert!(needs_renewal("not a certificate", at("2027-01-01")));
+        assert!(!needs_renewal(&pem, "share.test", at("2027-01-01")));
+        assert!(needs_renewal(&pem, "share.test", at("2027-02-15")));
+        assert!(needs_renewal(&pem, "internal.test", at("2027-01-01")));
+        assert!(needs_renewal(
+            "not a certificate",
+            "share.test",
+            at("2027-01-01")
+        ));
     }
 }

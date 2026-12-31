@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io,
     net::SocketAddr,
     sync::{
@@ -25,6 +26,7 @@ use super::{Body, Gateway, SESSION_COOKIE, respond};
 use crate::{authz::Backend, transport::BoxedStream};
 
 const MAX_UPSTREAM_CONNECTIONS: usize = 256;
+const CONFINED_PREFIX: &str = "lanshare_app_";
 
 const HOP_BY_HOP: [HeaderName; 8] = [
     CONNECTION,
@@ -128,7 +130,7 @@ async fn proxy(
     for name in forwarded {
         headers.remove(name);
     }
-    strip_session_cookie(headers);
+    restore_app_cookies(headers);
     headers.insert(HOST, HeaderValue::from_str(authority)?);
     headers.insert(
         "x-forwarded-for",
@@ -176,7 +178,7 @@ async fn proxy(
         });
     }
     strip_hop_by_hop(response.headers_mut(), switching);
-    filter_set_cookies(response.headers_mut());
+    confine_set_cookies(response.headers_mut());
     Ok(response.map(http_body_util::Either::Left))
 }
 
@@ -195,15 +197,28 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, upgrading: bool) {
     }
 }
 
-fn strip_session_cookie(headers: &mut HeaderMap) {
-    let kept: Vec<String> = headers
+fn restore_app_cookies(headers: &mut HeaderMap) {
+    let pairs: Vec<(String, String)> = headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .map(str::trim)
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(SESSION_COOKIE))
-        .map(str::to_owned)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let name = pair.split('=').next().unwrap_or_default().trim();
+            (name.to_owned(), pair.to_owned())
+        })
+        .collect();
+    let confined: HashSet<&str> = pairs
+        .iter()
+        .filter_map(|(name, _)| name.strip_prefix(CONFINED_PREFIX))
+        .collect();
+    let kept: Vec<&str> = pairs
+        .iter()
+        .filter(|(name, _)| !confined.contains(name.as_str()))
+        .map(|(_, pair)| pair.strip_prefix(CONFINED_PREFIX).unwrap_or(pair))
+        .filter(|pair| pair.split('=').next().map(str::trim) != Some(SESSION_COOKIE))
         .collect();
     headers.remove(COOKIE);
     if !kept.is_empty()
@@ -213,31 +228,38 @@ fn strip_session_cookie(headers: &mut HeaderMap) {
     }
 }
 
-fn filter_set_cookies(headers: &mut HeaderMap) {
+fn confine_set_cookies(headers: &mut HeaderMap) {
     let kept: Vec<HeaderValue> = headers
         .get_all(SET_COOKIE)
         .iter()
-        .filter(|value| allowed_set_cookie(value))
-        .cloned()
+        .filter_map(host_only_cookie)
         .collect();
     headers.remove(SET_COOKIE);
     headers.extend(kept.into_iter().map(|value| (SET_COOKIE, value)));
 }
 
-fn allowed_set_cookie(value: &HeaderValue) -> bool {
-    let Ok(value) = value.to_str() else {
-        return false;
-    };
-    let mut parts = value.split(';');
-    let name = parts
-        .next()
-        .and_then(|pair| pair.split_once('='))
-        .map(|(name, _)| name.trim());
-    name.is_some_and(|name| name != SESSION_COOKIE)
-        && !parts.any(|attribute| {
+fn host_only_cookie(value: &HeaderValue) -> Option<HeaderValue> {
+    let text = value.to_str().ok()?;
+    let (pair, attributes) = text.split_once(';').unwrap_or((text, ""));
+    let pair = pair.trim();
+    let (name, _) = pair.split_once('=')?;
+    if name.trim() == SESSION_COOKIE {
+        return None;
+    }
+    let (domain, kept): (Vec<&str>, Vec<&str>) = attributes
+        .split(';')
+        .map(str::trim)
+        .filter(|attribute| !attribute.is_empty())
+        .partition(|attribute| {
             attribute
                 .split('=')
                 .next()
                 .is_some_and(|key| key.trim().eq_ignore_ascii_case("domain"))
-        })
+        });
+    if domain.is_empty() {
+        return Some(value.clone());
+    }
+    let renamed = format!("{CONFINED_PREFIX}{pair}");
+    let cookie: Vec<&str> = std::iter::once(renamed.as_str()).chain(kept).collect();
+    HeaderValue::from_str(&cookie.join("; ")).ok()
 }

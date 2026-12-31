@@ -84,7 +84,8 @@ async fn echo(request: axum::extract::Request) -> impl IntoResponse {
         AppendHeaders([
             (SET_COOKIE, "app=1; Path=/"),
             (SET_COOKIE, "lanshare_session=forged"),
-            (SET_COOKIE, "wide=1; Path=/; domain=share.test"),
+            (SET_COOKIE, "lanshare_session=forged; Domain=share.test"),
+            (SET_COOKIE, "wide=1; domain=share.test; Path=/; Secure"),
         ]),
         Json(json!({ "uri": request.uri().to_string(), "headers": headers })),
     )
@@ -281,6 +282,25 @@ async fn body(response: Response<Incoming>) -> Bytes {
 }
 
 #[tokio::test]
+async fn a_confined_cookie_replaces_one_the_browser_already_had() {
+    let h = harness().await;
+    for (sent, received) in [
+        ("wide=home", "app=1; wide=home"),
+        ("wide=home; lanshare_app_wide=1", "app=1; wide=1"),
+        ("lanshare_app_wide=1; wide=home", "app=1; wide=1"),
+        ("lanshare_app_lanshare_session=1", "app=1"),
+    ] {
+        let mut request = h.request("docs.share.test", "/echo", true);
+        let cookies = format!("{}; {sent}", h.cookie);
+        request
+            .headers_mut()
+            .insert(COOKIE, cookies.parse().unwrap());
+        let echoed: Value = serde_json::from_slice(&body(h.send(request).await).await).unwrap();
+        assert_eq!(echoed["headers"]["cookie"], received, "{sent}");
+    }
+}
+
+#[tokio::test]
 async fn guests_without_a_session_are_sent_to_login() {
     let h = harness().await;
     let response = h
@@ -312,7 +332,10 @@ async fn granted_requests_reach_the_backend_scrubbed() {
     let response = h.send(request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let cookies: Vec<_> = response.headers().get_all(SET_COOKIE).iter().collect();
-    assert_eq!(cookies, ["app=1; Path=/"]);
+    assert_eq!(
+        cookies,
+        ["app=1; Path=/", "lanshare_app_wide=1; Path=/; Secure"]
+    );
 
     let echoed: Value = serde_json::from_slice(&body(response).await).unwrap();
     assert_eq!(echoed["uri"], "/echo?q=1");
