@@ -9,6 +9,7 @@ use instant_acme::{
     Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, Order,
     OrderStatus, RetryPolicy,
 };
+use rustls::crypto::aws_lc_rs;
 
 use super::dns::{DnsError, DnsProvider, Record, RecordKind};
 use crate::{authz::TlsConfig, write_private};
@@ -54,6 +55,7 @@ pub fn needs_renewal(cert_pem: &str, now: DateTime<Utc>) -> bool {
 
 impl Acme {
     pub fn new(dns: Arc<dyn DnsProvider>, domain: &str, directory: &str, state_dir: &Path) -> Self {
+        let _ = aws_lc_rs::default_provider().install_default();
         Self {
             dns,
             domain: domain.to_owned(),
@@ -148,6 +150,18 @@ impl Acme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infra::dns::Cloudflare;
+
+    #[tokio::test]
+    async fn an_unreachable_acme_server_is_an_error_not_a_panic() {
+        let acme = Acme::new(
+            Arc::new(Cloudflare::new(String::new())),
+            "share.test",
+            "https://127.0.0.1:1/directory",
+            Path::new("/nonexistent"),
+        );
+        assert!(matches!(acme.issue().await, Err(CertError::Acme(_))));
+    }
 
     #[test]
     fn renewal_is_due_within_thirty_days_of_expiry() {
