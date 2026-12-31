@@ -66,7 +66,6 @@ type Token = Arc<ArcSwap<String>>;
 pub struct Listeners {
     pub admin: SocketAddr,
     pub gateway: SocketAddr,
-    pub audit: SocketAddr,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -129,7 +128,6 @@ impl ControlPlane {
         gateway_reload: Option<Uri>,
         acme: Option<Acme>,
     ) -> io::Result<()> {
-        let audit_queue = audit::spawn_writer(self.store.clone());
         let control = Arc::new(self);
         let watcher = Watcher::new(config_path).map_err(io::Error::other)?;
         let reloader = control.clone();
@@ -143,12 +141,10 @@ impl ControlPlane {
         control.look_up_backends(look_up).await;
         tokio::spawn(control.clone().follow_backends());
         let admin = bind("admin", listeners.admin).await?;
-        let gateway = bind("gateway config", listeners.gateway).await?;
-        let audit = bind("audit ingest", listeners.audit).await?;
+        let gateway = bind("gateway", listeners.gateway).await?;
         tokio::try_join!(
             axum::serve(admin, admin::router(control.clone())).into_future(),
             axum::serve(gateway, gateway::router(control.clone())).into_future(),
-            axum::serve(audit, audit::router(&control, audit_queue)).into_future(),
         )?;
         Ok(())
     }

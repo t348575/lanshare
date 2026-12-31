@@ -13,9 +13,10 @@ use axum::{
 };
 use chrono::Utc;
 
-use super::{ApiError, ControlPlane, assemble, require_token};
+use super::{ApiError, ControlPlane, assemble, audit, require_token};
 
 pub fn router(control: Arc<ControlPlane>) -> Router {
+    let audit = audit::router(&control);
     Router::new()
         .route("/api/gateway/config", get(config))
         .route_layer(from_fn_with_state(
@@ -23,6 +24,7 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
             require_token,
         ))
         .with_state(control)
+        .merge(audit)
 }
 
 async fn config(

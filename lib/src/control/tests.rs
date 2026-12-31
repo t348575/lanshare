@@ -16,7 +16,6 @@ share_domain = "share.example.net"
 
 [control_plane]
 url = "http://control.example.net:8080"
-audit_url = "http://control.example.net:8081"
 
 [services.docs]
 backend_host = "10.0.0.1"
@@ -85,18 +84,24 @@ fn bearer(token: &str) -> String {
 }
 
 #[tokio::test]
-async fn gateway_port_serves_config_and_nothing_else() {
+async fn gateway_port_offers_only_config_reads_and_audit_appends() {
     let control = control();
     let router = gateway::router(control.clone());
     let gw = bearer(&control.gateway_token.load());
     let auth = [("authorization", gw.as_str())];
 
-    assert_eq!(
-        call(&router, Method::GET, "/api/shares", &auth, None)
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
+    for path in [
+        "/api/shares",
+        "/api/services",
+        "/api/audit",
+        "/api/gateway",
+        "/api/gateway/token",
+    ] {
+        for method in [Method::GET, Method::POST] {
+            let status = call(&router, method, path, &auth, None).await.0;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
     for method in [Method::POST, Method::PATCH, Method::PUT, Method::DELETE] {
         let status = call(&router, method, "/api/gateway/config", &auth, None)
             .await
@@ -250,9 +255,9 @@ async fn admin_rejects_unknown_references_and_non_members() {
 }
 
 #[tokio::test]
-async fn audit_port_only_appends() {
+async fn audit_only_appends() {
     let control = control();
-    let router = audit::router(&control, audit::spawn_writer(control.store.clone()));
+    let router = gateway::router(control.clone());
     let gw = bearer(&control.gateway_token.load());
     let auth = [("authorization", gw.as_str())];
 
@@ -262,6 +267,18 @@ async fn audit_port_only_appends() {
             .0;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
+
+    let admin = bearer(&control.admin_token.load());
+    let status = call(
+        &router,
+        Method::POST,
+        "/api/gateway/audit",
+        &[("authorization", &admin)],
+        Some(json!([])),
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let entry = json!([{
         "at": 5, "email": "a@example.com", "provider": "google", "host": "docs.share.example.net",

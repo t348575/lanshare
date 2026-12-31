@@ -19,7 +19,7 @@ const PROBE_THRESHOLD: usize = 10;
 
 type Batch = Arc<Vec<AuditEntry>>;
 
-pub fn router(control: &ControlPlane, queue: Sender<Batch>) -> Router {
+pub fn router(control: &ControlPlane) -> Router {
     Router::new()
         .route("/api/gateway/audit", post(ingest))
         .route_layer(from_fn_with_state(
@@ -27,7 +27,7 @@ pub fn router(control: &ControlPlane, queue: Sender<Batch>) -> Router {
             require_token,
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(queue)
+        .with_state(spawn_writer(control.store.clone()))
 }
 
 async fn ingest(
@@ -38,7 +38,7 @@ async fn ingest(
     StatusCode::ACCEPTED
 }
 
-pub fn spawn_writer(store: Arc<Store>) -> Sender<Batch> {
+fn spawn_writer(store: Arc<Store>) -> Sender<Batch> {
     let (queue, mut batches) = broadcast::channel::<Batch>(QUEUE_BATCHES);
     tokio::task::spawn_blocking(move || {
         let mut misses = HashMap::new();

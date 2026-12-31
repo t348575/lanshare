@@ -55,7 +55,9 @@ if a change would.
   `services` table, after `authorize()` returns `Serve`.
 - **No secrets in logs, including on error paths.** The config file holds OAuth
   client secrets. Log field names, not values.
-- **The gateway's config endpoint has no mutating routes.** Not one.
+- **The gateway's config endpoint has no mutating routes.** Not one. Its port
+  carries one other route, append-only audit intake, and never anything from the
+  admin API.
 
 ## Conventions
 

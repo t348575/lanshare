@@ -78,8 +78,6 @@ enum Commands {
         admin_listen: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:9443")]
         gateway_listen: SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:9444")]
-        audit_listen: SocketAddr,
         #[arg(
             long,
             help = "Gateway /internal/reload URL to push changes to [default: rely on its poll]"
@@ -97,7 +95,7 @@ enum Commands {
         #[arg(
             long,
             env = "LANSHARE_AUDIT_URL",
-            default_value = "http://127.0.0.1:9444/api/gateway/audit"
+            default_value = "http://127.0.0.1:9443/api/gateway/audit"
         )]
         audit_url: hyper::Uri,
         #[arg(long, default_value = "0.0.0.0:443")]
@@ -285,7 +283,6 @@ async fn run(command: Commands) -> Result<()> {
             acme_directory,
             admin_listen,
             gateway_listen,
-            audit_listen,
             gateway_reload_url,
         } => {
             let state_dir = state_dir.map_or_else(default_state_dir, Ok)?;
@@ -315,7 +312,6 @@ async fn run(command: Commands) -> Result<()> {
                 Listeners {
                     admin: admin_listen,
                     gateway: gateway_listen,
-                    audit: audit_listen,
                 },
                 &config,
                 gateway_reload_url,

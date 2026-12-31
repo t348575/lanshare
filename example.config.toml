@@ -19,7 +19,6 @@ wake_url = "https://go.example.net"
 
 [control_plane]
 url       = "http://control.internal.example.net:9443"
-audit_url = "http://control.internal.example.net:9444"
 
 [oauth.google]
 type          = "oidc"

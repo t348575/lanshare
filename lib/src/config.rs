@@ -53,7 +53,6 @@ fn default_gateway_subdomain() -> String {
 #[serde(deny_unknown_fields)]
 pub struct ControlPlane {
     pub url: String,
-    pub audit_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,12 +210,6 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<ValidationError>> {
         &mut errors,
         "control_plane.url",
         &cfg.control_plane.url,
-        &["http", "https"],
-    );
-    validate_url(
-        &mut errors,
-        "control_plane.audit_url",
-        &cfg.control_plane.audit_url,
         &["http", "https"],
     );
 
@@ -413,7 +406,6 @@ share_domain = "share.example.net"
 
 [control_plane]
 url = "http://control.example.net:8080"
-audit_url = "http://control.example.net:8081"
 
 [oauth.google]
 type = "oidc"
@@ -442,7 +434,6 @@ client_secret = "secret"
             wake_url: None,
             control_plane: ControlPlane {
                 url: "http://control.internal.example.net:9443".to_owned(),
-                audit_url: "http://control.internal.example.net:9444".to_owned(),
             },
             services: BTreeMap::from([("docs".to_owned(), service())]),
             oauth: BTreeMap::from([(
@@ -717,11 +708,11 @@ client_secret = "secret"
         let message = load(&path).expect_err("TOML must be rejected").to_string();
         assert!(!message.contains("31337"), "{message}");
 
-        let missing = MINIMAL.replace("audit_url", "# audit_url");
+        let missing = MINIMAL.replace("url = \"http:", "# url = \"http:");
         fs::write(&path, missing).expect("write test config");
         let message = load(&path).expect_err("TOML must be rejected").to_string();
         let _ = fs::remove_file(&path);
-        assert!(message.contains("missing field `audit_url`"), "{message}");
+        assert!(message.contains("missing field `url`"), "{message}");
     }
 
     #[test]

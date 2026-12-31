@@ -17,12 +17,11 @@ Put the settings in `gateway.env`, mode 0600:
 MESH_AUTHKEY=...
 LANSHARE_GATEWAY_TOKEN=...
 LANSHARE_CONFIG_URL=http://<control-plane>:9443/api/gateway/config
-LANSHARE_AUDIT_URL=http://<control-plane>:9444/api/gateway/audit
+LANSHARE_AUDIT_URL=http://<control-plane>:9443/api/gateway/audit
 ```
 
 `<control-plane>` is the control plane's mesh address. Start `lanshare control`
-with `--gateway-listen` and `--audit-listen` on that address, because both default
-to loopback.
+with `--gateway-listen` on that address, because it defaults to loopback.
 
 ```sh
 docker run -d --name lanshare-gw --restart unless-stopped \
@@ -87,7 +86,7 @@ first, waiting at most five seconds, so allow about ten seconds for a stop.
 | the `apk add tailscale` line in the Dockerfile | `lib/` and `cli/` |
 | the marked block in `entrypoint.sh` | `Socks5Transport`, if the client speaks SOCKS5 |
 | `MESH_STATE_DIR` and its tmpfs path | the gateway's flags |
-| the mesh policy, re-expressed per design §14.2 | the four rules §14.2 states |
+| the mesh policy, re-expressed per design §14.2 | the three rules §14.2 states |
 | the `serve` line, or its removal | the gateway's 60 s config poll, which covers its absence |
 
 `grep -ri tailscale lib/ cli/` should print nothing. Anything it finds is a mesh
