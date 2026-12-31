@@ -19,7 +19,7 @@ use hyper::{
     client::conn::http1 as client,
     header::{CONNECTION, CONTENT_SECURITY_POLICY, IF_NONE_MATCH, SET_COOKIE, UPGRADE},
 };
-use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -248,7 +248,7 @@ impl Harness {
         roots
             .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
             .unwrap();
-        let mut config = ClientConfig::builder_with_provider(provider())
+        let mut config = ClientConfig::builder_with_provider(crypto())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)

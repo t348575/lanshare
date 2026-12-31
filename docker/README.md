@@ -52,7 +52,7 @@ leaves the shares in place.
 |---|---|---|
 | `MESH_AUTHKEY` | yes: reusable, ephemeral, pre-authorized, tagged `tag:lanshare-gw` | |
 | `LANSHARE_GATEWAY_TOKEN` | yes: the control plane's `gateway_token` | |
-| `LANSHARE_CONFIG_URL` | yes: reached through the mesh | |
+| `LANSHARE_CONFIG_URL` | yes: `http` or `https`, reached through the mesh. A name must resolve from the container; private DNS does not | |
 | `LANSHARE_AUDIT_URL` | yes: reached through the mesh | |
 | `MESH_HOSTNAME` | no | `lanshare-gw` |
 | `MESH_TAGS` | only with an OAuth client secret as the key, which needs the tag stated: `tag:lanshare-gw` | |

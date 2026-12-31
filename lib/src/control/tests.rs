@@ -313,7 +313,14 @@ fn assembly_keeps_future_and_live_shares_only() {
     let revoked = store.create(new_share(&["docs"], 300), 0).unwrap();
     store.revoke(&revoked.id, 0).unwrap();
 
-    let payload = assemble(&control.config.load(), store, &control.tls.load(), 100).unwrap();
+    let payload = assemble(
+        &control.config.load(),
+        &control.addresses.load(),
+        store,
+        &control.tls.load(),
+        100,
+    )
+    .unwrap();
     let ids: Vec<_> = payload.shares.iter().map(|share| &share.id).collect();
     assert_eq!(ids, [&future.id]);
     assert_eq!(payload.shares[0].emails, ["b@example.com"]);
@@ -445,4 +452,56 @@ async fn rotating_the_gateway_token_retires_the_old_one() {
             .decode(control.gateway_token.load().as_str())
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn backend_names_reach_the_gateway_as_checked_addresses() {
+    let control = control();
+    let mut cfg = Config::clone(&control.config.load());
+    cfg.allowed_backends = vec!["100.64.0.0/10".parse().unwrap()];
+    let service = cfg.services.get_mut("docs").unwrap();
+    service.backend_host = "docs.home.test".to_owned();
+    control.config.store(Arc::new(cfg));
+    let served = || {
+        assemble(
+            &control.config.load(),
+            &control.addresses.load(),
+            &control.store,
+            &control.tls.load(),
+            0,
+        )
+        .unwrap()
+    };
+    let docs = |host: &str| {
+        assert_eq!(host, "docs.home.test");
+        ["192.168.1.2", "100.64.0.7"].map(|ip| ip.parse().unwrap())
+    };
+
+    assert!(served().services.is_empty(), "nothing is served unresolved");
+
+    control
+        .look_up_backends(async |host| Ok(docs(host).to_vec()))
+        .await;
+    let first = served();
+    assert_eq!(first.services["docs"].backend_host, "100.64.0.7");
+    assert_eq!(
+        first.services["docs"].host_override.as_deref(),
+        Some("docs.home.test")
+    );
+
+    let reversed = async |host: &str| Ok(docs(host).into_iter().rev().collect());
+    control.look_up_backends(reversed).await;
+    control
+        .look_up_backends(async |_| Err(std::io::Error::other("dns is down")))
+        .await;
+    let unchanged = served();
+    assert_eq!(unchanged.version, first.version);
+    assert_eq!(unchanged.services, first.services);
+
+    control
+        .look_up_backends(async |_| Ok(vec!["203.0.113.9".parse().unwrap()]))
+        .await;
+    let outside = served();
+    assert!(outside.version > first.version);
+    assert!(outside.services.is_empty(), "an address outside is refused");
 }

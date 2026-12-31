@@ -40,6 +40,7 @@ async fn config(
     }
     let payload = assemble(
         &control.config.load(),
+        &control.addresses.load(),
         &control.store,
         &control.tls.load(),
         Utc::now().timestamp(),

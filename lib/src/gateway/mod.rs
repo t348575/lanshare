@@ -32,8 +32,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::{CryptoProvider, aws_lc_rs},
+    ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -51,7 +50,7 @@ use crate::{
     oauth::{self, HttpClient, OAuthError, Providers},
     session,
     store::{AuditDecision, AuditEntry},
-    transport::Transport,
+    transport::{Transport, crypto, public_roots, tls_connector},
 };
 
 pub const SESSION_COOKIE: &str = "lanshare_session";
@@ -141,17 +140,12 @@ impl Gateway {
             }
         };
         tracing::info!(version = config.version, "config loaded");
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let client = ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         let http = oauth::http_client()?;
         Ok(Arc::new(Self {
             state: ArcSwap::from_pointee(RuntimeState::new(config, &http)?),
             transport,
             source,
-            connector: TlsConnector::from(Arc::new(client)),
+            connector: tls_connector(public_roots())?,
             http,
             active: Arc::default(),
             last_request: AtomicI64::default(),
@@ -162,7 +156,7 @@ impl Gateway {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<(), GatewayError> {
-        let mut tls = ServerConfig::builder_with_provider(provider())
+        let mut tls = ServerConfig::builder_with_provider(crypto())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(CertResolver(self.clone())));
@@ -359,11 +353,7 @@ fn certified_key(tls: &TlsConfig) -> Result<Arc<CertifiedKey>, GatewayError> {
     let chain =
         CertificateDer::pem_slice_iter(tls.cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(tls.key_pem.as_bytes())?;
-    Ok(Arc::new(CertifiedKey::from_der(chain, key, &provider())?))
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(aws_lc_rs::default_provider())
+    Ok(Arc::new(CertifiedKey::from_der(chain, key, &crypto())?))
 }
 
 struct CertResolver(Arc<Gateway>);

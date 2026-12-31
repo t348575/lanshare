@@ -5,7 +5,7 @@ mod gateway;
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -33,6 +33,7 @@ use tokio::{net::TcpListener, sync::Notify};
 
 pub use admin::{ServiceView, ShareView};
 pub use assemble::assemble;
+use assemble::{Addresses, dialable};
 
 use crate::{
     authz::TlsConfig,
@@ -43,11 +44,15 @@ use crate::{
 };
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_INTERVAL: Duration = Duration::from_secs(60);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RENEWAL_CHECK: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub struct ControlPlane {
     config: ArcSwap<Config>,
+    addresses: ArcSwap<Addresses>,
     changed: Notify,
+    reloaded: Notify,
     store: Arc<Store>,
     tls: ArcSwap<TlsConfig>,
     last_gateway_fetch: AtomicI64,
@@ -80,7 +85,9 @@ impl ControlPlane {
             gateway_token: Arc::new(ArcSwap::from_pointee(URL_SAFE_NO_PAD.encode(gateway))),
             token_dir: None,
             config: ArcSwap::from_pointee(config),
+            addresses: ArcSwap::default(),
             changed: Notify::new(),
+            reloaded: Notify::new(),
             store: Arc::new(store),
             tls: ArcSwap::from_pointee(tls),
             last_gateway_fetch: AtomicI64::new(0),
@@ -133,6 +140,8 @@ impl ControlPlane {
         if let Some(acme) = acme {
             tokio::spawn(control.clone().renew_certificates(acme));
         }
+        control.look_up_backends(look_up).await;
+        tokio::spawn(control.clone().follow_backends());
         let admin = bind("admin", listeners.admin).await?;
         let gateway = bind("gateway config", listeners.gateway).await?;
         let audit = bind("audit ingest", listeners.audit).await?;
@@ -197,6 +206,60 @@ impl ControlPlane {
             Err(error) => tracing::error!(%error, "config swapped but the version bump failed"),
         }
         self.changed.notify_one();
+        self.reloaded.notify_one();
+    }
+
+    async fn follow_backends(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                () = self.reloaded.notified() => {}
+                () = tokio::time::sleep(LOOKUP_INTERVAL) => {}
+            }
+            self.look_up_backends(look_up).await;
+        }
+    }
+
+    async fn look_up_backends(&self, look_up: impl AsyncFn(&str) -> io::Result<Vec<IpAddr>>) {
+        let config = self.config.load_full();
+        let known = self.addresses.load_full();
+        let mut latest = Addresses::new();
+        for service in config.services.values() {
+            let host = &service.backend_host;
+            if host.parse::<IpAddr>().is_ok() || latest.contains_key(host) {
+                continue;
+            }
+            match look_up(host).await {
+                Ok(mut found) => {
+                    found.sort();
+                    found.dedup();
+                    latest.insert(host.clone(), found);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, host, "backend name did not resolve");
+                    if let Some(previous) = known.get(host) {
+                        latest.insert(host.clone(), previous.clone());
+                    }
+                }
+            }
+        }
+        for (name, service) in &config.services {
+            if latest.contains_key(&service.backend_host)
+                && dialable(&config, &latest, service).is_none()
+            {
+                tracing::warn!(
+                    service = name,
+                    "backend name has no address in allowed_backends"
+                );
+            }
+        }
+        if latest == *known {
+            return;
+        }
+        self.addresses.store(Arc::new(latest));
+        if let Err(error) = self.store.bump_config_version() {
+            tracing::error!(%error, "backend addresses changed but the version bump failed");
+        }
+        self.changed.notify_one();
     }
 
     async fn renew_certificates(self: Arc<Self>, acme: Acme) {
@@ -239,6 +302,11 @@ impl ControlPlane {
             }
         }
     }
+}
+
+async fn look_up(host: &str) -> io::Result<Vec<IpAddr>> {
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 0))).await??;
+    Ok(found.map(|address| address.ip()).collect())
 }
 
 async fn push_after_mutation(

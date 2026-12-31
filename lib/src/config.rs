@@ -31,6 +31,16 @@ pub struct Config {
     pub oauth: OAuthConfig,
 }
 
+impl Config {
+    pub fn allows_backend(&self, address: IpAddr) -> bool {
+        self.allowed_backends.is_empty()
+            || self
+                .allowed_backends
+                .iter()
+                .any(|network| network.contains(&address))
+    }
+}
+
 fn default_auth_subdomain() -> String {
     "auth".to_owned()
 }
@@ -207,7 +217,7 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<ValidationError>> {
         &mut errors,
         "control_plane.audit_url",
         &cfg.control_plane.audit_url,
-        &["http"],
+        &["http", "https"],
     );
 
     if let Some(wake_url) = &cfg.wake_url {
@@ -248,12 +258,7 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<ValidationError>> {
 
         match service.backend_host.parse::<IpAddr>() {
             Ok(ip) => {
-                if !cfg.allowed_backends.is_empty()
-                    && !cfg
-                        .allowed_backends
-                        .iter()
-                        .any(|network| network.contains(&ip))
-                {
+                if !cfg.allows_backend(ip) {
                     invalid(
                         &mut errors,
                         format!("{field}.backend_host"),
@@ -265,11 +270,6 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<ValidationError>> {
                 &mut errors,
                 format!("{field}.backend_host"),
                 "must be an IP address or lowercase DNS hostname",
-            ),
-            Err(_) if !cfg.allowed_backends.is_empty() => invalid(
-                &mut errors,
-                format!("{field}.backend_host"),
-                "hostnames cannot be checked against allowed_backends; use an IP address",
             ),
             Err(_) => {}
         }
@@ -604,19 +604,8 @@ client_secret = "secret"
     }
 
     #[test]
-    fn rejects_hostname_backend_when_allowed_backends_is_set() {
+    fn accepts_hostname_backend_to_check_once_resolved() {
         let mut cfg = valid_config();
-        cfg.services
-            .get_mut("docs")
-            .expect("docs service")
-            .backend_host = "docs.internal.example.net".to_owned();
-        assert_flags(&cfg, "services.docs.backend_host");
-    }
-
-    #[test]
-    fn accepts_hostname_backend_when_allowed_backends_is_empty() {
-        let mut cfg = valid_config();
-        cfg.allowed_backends.clear();
         cfg.services
             .get_mut("docs")
             .expect("docs service")
