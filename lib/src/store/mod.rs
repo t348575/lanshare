@@ -17,7 +17,10 @@ pub use shares::{NewShare, Share, ShareFilter, SharePatch};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const MIGRATION_LIST: &[M] = &[M::up(include_str!("migrations/01-initial.sql"))];
+const MIGRATION_LIST: &[M] = &[
+    M::up(include_str!("migrations/01-initial.sql")),
+    M::up(include_str!("migrations/02-landing-url.sql")),
+];
 const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_LIST);
 
 pub struct Store {
@@ -107,6 +110,7 @@ mod tests {
             valid_from: 100,
             valid_until: 200,
             note: None,
+            landing_url: None,
             created_by: None,
         }
     }
@@ -237,6 +241,27 @@ mod tests {
         };
         assert_eq!(patch(&["photos", "docs"], &[]), ["docs", "photos"]);
         assert_eq!(patch(&["wiki"], &["docs"]), ["photos", "wiki"]);
+    }
+
+    #[test]
+    fn a_landing_url_is_kept_until_it_is_cleared() {
+        let store = memory();
+        let url = "https://docs.share.test/s/1".to_owned();
+        let new = NewShare {
+            landing_url: Some(url.clone()),
+            ..new_share(&["a@example.com"])
+        };
+        let id = store.create(new, 50).unwrap().id;
+        let patch = |landing_url: Option<&str>| {
+            let patch = SharePatch {
+                landing_url: landing_url.map(str::to_owned),
+                ..SharePatch::default()
+            };
+            store.patch(&id, patch, 60).unwrap().landing_url
+        };
+        assert_eq!(patch(None), Some(url));
+        assert_eq!(patch(Some("")), None);
+        assert_eq!(patch(None), None);
     }
 
     #[test]

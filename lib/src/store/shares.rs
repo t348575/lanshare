@@ -19,6 +19,7 @@ pub struct Share {
     pub created_at: i64,
     pub created_by: Option<String>,
     pub note: Option<String>,
+    pub landing_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +31,7 @@ pub struct NewShare {
     pub valid_from: i64,
     pub valid_until: i64,
     pub note: Option<String>,
+    pub landing_url: Option<String>,
     pub created_by: Option<String>,
 }
 
@@ -44,6 +46,7 @@ pub struct SharePatch {
     pub valid_from: Option<i64>,
     pub valid_until: Option<i64>,
     pub note: Option<String>,
+    pub landing_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -62,8 +65,9 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO shares
-               (id, services, providers, valid_from, valid_until, created_at, created_by, note)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (id, services, providers, valid_from, valid_until, created_at, created_by, note,
+                landing_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
                 Json(&new.services),
@@ -72,7 +76,8 @@ impl Store {
                 new.valid_until,
                 now,
                 new.created_by,
-                new.note
+                new.note,
+                new.landing_url
             ],
         )?;
         add_members(&tx, &id, &new.emails, now)?;
@@ -98,14 +103,16 @@ impl Store {
                services    = COALESCE(?2, services),
                valid_from  = COALESCE(?3, valid_from),
                valid_until = COALESCE(?4, valid_until),
-               note        = COALESCE(?5, note)
+               note        = COALESCE(?5, note),
+               landing_url = NULLIF(COALESCE(?6, landing_url), '')
              WHERE id = ?1 AND revoked_at IS NULL",
             params![
                 id,
                 patch.services.as_ref().map(Json),
                 patch.valid_from,
                 patch.valid_until,
-                patch.note
+                patch.note,
+                patch.landing_url
             ],
         )?;
         if changed == 0 {
@@ -178,7 +185,8 @@ fn select(
         .prepare(
             "SELECT id, services, providers, valid_from, valid_until, created_at, created_by, note,
                     (SELECT json_group_array(email) FROM
-                      (SELECT email FROM live_members WHERE share_id = s.id ORDER BY added_at, email))
+                      (SELECT email FROM live_members WHERE share_id = s.id ORDER BY added_at, email)),
+                    landing_url
              FROM live_shares s
              WHERE (?1 IS NULL OR s.id = ?1)
                AND (?2 IS NULL OR EXISTS
@@ -197,6 +205,7 @@ fn select(
                 created_by: row.get(6)?,
                 note: row.get(7)?,
                 emails: row.get::<_, Json<_>>(8)?.0,
+                landing_url: row.get(9)?,
             })
         })?
         .collect::<Result<_, _>>()?;

@@ -38,6 +38,9 @@ pub fn share(view: &ShareView, now: i64) -> String {
     if let Some(providers) = &share.providers {
         lines.push(format!("  login with {}", list(providers)));
     }
+    if let Some(page) = &share.landing_url {
+        lines.push(format!("  opens {page}"));
+    }
     if let Some(note) = &share.note {
         lines.push(format!("  note: {note}"));
     }
@@ -252,6 +255,7 @@ mod tests {
                 created_at: 0,
                 created_by: None,
                 note: None,
+                landing_url: None,
             },
             urls: vec!["https://docs.share.example.net".to_owned()],
             link: None,

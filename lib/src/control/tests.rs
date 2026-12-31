@@ -46,6 +46,7 @@ fn new_share(services: &[&str], valid_until: i64) -> NewShare {
         valid_from: 0,
         valid_until,
         note: None,
+        landing_url: None,
         created_by: None,
     }
 }
@@ -252,6 +253,52 @@ async fn admin_rejects_unknown_references_and_non_members() {
     control.config.store(Arc::new(cfg));
     let (_, _, body) = call(&router, Method::GET, &uri, &auth, None).await;
     assert_eq!(body["link"], format!("https://go.example.net/{id}"));
+}
+
+#[tokio::test]
+async fn a_landing_page_must_be_at_one_of_the_shares_services() {
+    let control = control();
+    let router = admin::router(control.clone());
+    let auth = bearer(&control.admin_token.load());
+    let headers = [("authorization", auth.as_str())];
+    let origin = "https://docs.share.example.net";
+    let create = async |url: String| {
+        let body = json!({
+            "emails": ["a@example.com"], "services": ["docs"],
+            "valid_from": 0, "valid_until": 9_999_999_999_i64, "landing_url": url,
+        });
+        call(&router, Method::POST, "/api/shares", &headers, Some(body)).await
+    };
+    for url in [
+        "http://docs.share.example.net/s/1".to_owned(),
+        format!("{origin}.evil.example/"),
+        format!("{origin}:8443/"),
+        "https://docs.share.example.net@evil.example/".to_owned(),
+        "https://me:pw@docs.share.example.net/".to_owned(),
+        "https://photos.share.example.net/".to_owned(),
+        "javascript:alert(1)".to_owned(),
+        "/s/1".to_owned(),
+    ] {
+        assert_eq!(
+            create(url.clone()).await.0,
+            StatusCode::BAD_REQUEST,
+            "{url}"
+        );
+    }
+
+    let (status, _, share) = create(format!(" {origin}/s/1?x=2 ")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(share["landing_url"], format!("{origin}/s/1?x=2"));
+    assert_eq!(create(" ".to_owned()).await.2["landing_url"], Value::Null);
+
+    let path = format!("/api/shares/{}", share["id"].as_str().unwrap());
+    let patch = async |body| call(&router, Method::PATCH, &path, &headers, Some(body)).await;
+    let (status, ..) = patch(json!({ "remove_services": ["docs"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, share) = patch(json!({ "note": "x" })).await;
+    assert_eq!(share["landing_url"], format!("{origin}/s/1?x=2"));
+    let (_, _, share) = patch(json!({ "landing_url": "", "remove_services": ["docs"] })).await;
+    assert_eq!(share["landing_url"], Value::Null);
 }
 
 #[tokio::test]

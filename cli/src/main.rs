@@ -208,6 +208,12 @@ enum ShareCommand {
         until: DateTime<Utc>,
         #[arg(short, long)]
         note: Option<String>,
+        #[arg(
+            long = "open",
+            value_name = "URL",
+            help = "Page the link opens, at one of the services [default: the front page]"
+        )]
+        landing_url: Option<String>,
     },
     #[command(visible_alias = "ls", about = "List current and upcoming shares")]
     List {
@@ -222,9 +228,9 @@ enum ShareCommand {
     Show { id: String },
     #[command(
         visible_alias = "edit",
-        about = "Change a share's people, services, times or note",
+        about = "Change a share's people, services, times, page or note",
         group = ArgGroup::new("change").required(true).multiple(true).args([
-            "add_emails", "remove_emails", "add_services", "remove_services", "from", "until", "note",
+            "add_emails", "remove_emails", "add_services", "remove_services", "from", "until", "note", "landing_url",
         ]),
         after_help = "Example:\n  lanshare share patch k3ph2wqx --add-email dad@example.com --remove-service photos"
     )]
@@ -244,6 +250,12 @@ enum ShareCommand {
         until: Option<DateTime<Utc>>,
         #[arg(short, long)]
         note: Option<String>,
+        #[arg(
+            long = "open",
+            value_name = "URL",
+            help = "Page the link opens; empty to go back to the front page"
+        )]
+        landing_url: Option<String>,
     },
     #[command(visible_alias = "rm", about = "End a share now; its record is kept")]
     Revoke { id: String },
@@ -517,6 +529,7 @@ async fn share(api: Api, cmd: ShareCommand) -> Result<()> {
             from,
             until,
             note,
+            landing_url,
         } => {
             let new = NewShare {
                 emails,
@@ -525,6 +538,7 @@ async fn share(api: Api, cmd: ShareCommand) -> Result<()> {
                 valid_from: from.map_or(now, |at| at.timestamp()),
                 valid_until: until.timestamp(),
                 note,
+                landing_url,
                 created_by: None,
             };
             let body = serde_json::to_string(&new)?;
@@ -555,6 +569,7 @@ async fn share(api: Api, cmd: ShareCommand) -> Result<()> {
             from,
             until,
             note,
+            landing_url,
         } => {
             let patch = SharePatch {
                 add_members: add_emails,
@@ -565,6 +580,7 @@ async fn share(api: Api, cmd: ShareCommand) -> Result<()> {
                 valid_from: from.map(|at| at.timestamp()),
                 valid_until: until.map(|at| at.timestamp()),
                 note,
+                landing_url,
             };
             let body = serde_json::to_string(&patch)?;
             let response = one(&api, Method::PATCH, &id, body).await?;

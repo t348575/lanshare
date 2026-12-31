@@ -11,6 +11,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use super::{ApiError, ControlPlane, push_after_mutation, require_token};
 use crate::{
@@ -100,10 +101,15 @@ async fn list(
 
 async fn create(
     State(control): Control,
-    Json(new): Json<NewShare>,
+    Json(mut new): Json<NewShare>,
 ) -> Result<Json<ShareView>, ApiError> {
     let cfg = control.config.load();
     known(&cfg, &new.services, new.providers.as_deref())?;
+    new.landing_url = new
+        .landing_url
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| landing_page(&cfg, &new.services, &url))
+        .transpose()?;
     let share = control.store.create(new, Utc::now().timestamp())?;
     Ok(Json(ShareView::new(&cfg, share)))
 }
@@ -119,7 +125,7 @@ async fn show(
 async fn patch(
     State(control): Control,
     Path(id): Path<String>,
-    Json(patch): Json<SharePatch>,
+    Json(mut patch): Json<SharePatch>,
 ) -> Result<Json<ShareView>, ApiError> {
     let cfg = control.config.load();
     known(&cfg, patch.services.as_deref().unwrap_or_default(), None)?;
@@ -142,6 +148,19 @@ async fn patch(
         .find(|name| !current.contains(name))
     {
         return Err(ApiError::Invalid(format!("{service} is not in {id}")));
+    }
+    let services: Vec<String> = current
+        .iter()
+        .filter(|name| !patch.remove_services.contains(name))
+        .chain(&patch.add_services)
+        .cloned()
+        .collect();
+    if let Some(url) = patch.landing_url.as_ref().or(share.landing_url.as_ref()) {
+        patch.landing_url = Some(if url.trim().is_empty() {
+            String::new()
+        } else {
+            landing_page(&cfg, &services, url)?
+        });
     }
     let share = control.store.patch(&id, patch, Utc::now().timestamp())?;
     Ok(Json(ShareView::new(&cfg, share)))
@@ -219,6 +238,28 @@ fn known(cfg: &Config, services: &[String], providers: Option<&[String]>) -> Res
         )));
     }
     Ok(())
+}
+
+fn landing_page(cfg: &Config, services: &[String], url: &str) -> Result<String, ApiError> {
+    Url::parse(url.trim())
+        .ok()
+        .filter(|page| {
+            page.scheme() == "https"
+                && page.port().is_none()
+                && page.username().is_empty()
+                && page.password().is_none()
+                && services
+                    .iter()
+                    .any(|name| page.origin().ascii_serialization() == service_url(cfg, name))
+        })
+        .map(String::from)
+        .ok_or_else(|| {
+            let origins: Vec<String> = services.iter().map(|name| service_url(cfg, name)).collect();
+            ApiError::Invalid(format!(
+                "the page to open must be at {}",
+                origins.join(" or ")
+            ))
+        })
 }
 
 fn unknown<'a>(kind: &str, name: &str, configured: impl Iterator<Item = &'a String>) -> String {
