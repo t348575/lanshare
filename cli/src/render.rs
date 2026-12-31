@@ -16,6 +16,7 @@ pub fn share(view: &ShareView, now: i64) -> String {
     )];
     lines.extend(share.emails.iter().map(|email| format!("  {email}")));
     lines.extend(view.urls.iter().map(|url| format!("  {url}")));
+    lines.extend(view.link.iter().map(|link| format!("  send them {link}")));
     let from = if share.valid_from <= now {
         "now".to_owned()
     } else {
@@ -253,6 +254,7 @@ mod tests {
                 note: None,
             },
             urls: vec!["https://docs.share.example.net".to_owned()],
+            link: None,
         }
     }
 
@@ -263,6 +265,14 @@ mod tests {
             "k3ph2wqx  2 members → docs\n  someone@example.com\n  mum@example.com\n  \
              https://docs.share.example.net\n  valid now → 2026-08-18T12:00Z (7d left)\n"
         );
+    }
+
+    #[test]
+    fn a_share_shows_the_link_to_send_when_there_is_one() {
+        let mut view = view("k3ph2wqx", 0, NOON);
+        assert!(!share(&view, NOON).contains("send them"));
+        view.link = Some("https://go.example.net/k3ph2wqx".to_owned());
+        assert!(share(&view, NOON).contains("\n  send them https://go.example.net/k3ph2wqx\n"));
     }
 
     #[test]

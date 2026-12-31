@@ -23,6 +23,8 @@ pub struct Config {
     pub allowed_backends: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub internal_domains: Vec<String>,
+    #[serde(default)]
+    pub wake_url: Option<String>,
     pub control_plane: ControlPlane,
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
@@ -207,6 +209,22 @@ pub fn validate(cfg: &Config) -> Result<(), Vec<ValidationError>> {
         &cfg.control_plane.audit_url,
         &["http"],
     );
+
+    if let Some(wake_url) = &cfg.wake_url {
+        validate_url(&mut errors, "wake_url", wake_url, &["https"]);
+        let beneath_shares = Url::parse(wake_url).is_ok_and(|url| {
+            url.host_str().map(trim_root_dot).is_some_and(|host| {
+                host == share_domain || host.ends_with(&format!(".{share_domain}"))
+            })
+        });
+        if beneath_shares {
+            invalid(
+                &mut errors,
+                "wake_url",
+                "must be outside share_domain, whose session cookie it would receive",
+            );
+        }
+    }
 
     for (name, service) in &cfg.services {
         let field = format!("services.{name}");
@@ -421,6 +439,7 @@ client_secret = "secret"
             gateway_subdomain: "gw".to_owned(),
             allowed_backends: vec!["10.0.0.0/8".parse().expect("valid network")],
             internal_domains: vec!["internal.example.net".to_owned()],
+            wake_url: None,
             control_plane: ControlPlane {
                 url: "http://control.internal.example.net:9443".to_owned(),
                 audit_url: "http://control.internal.example.net:9444".to_owned(),
@@ -755,5 +774,24 @@ client_secret = "secret"
         candidate.allowed_backends.clear();
         candidate.internal_domains.clear();
         assert_eq!(immutable_fields_changed(&running, &candidate), None);
+    }
+
+    #[test]
+    fn wake_url_must_not_receive_session_cookies() {
+        let mut cfg = valid_config();
+        for good in ["https://go.example.net", "https://example.net/open"] {
+            cfg.wake_url = Some(good.to_owned());
+            assert_valid(&cfg);
+        }
+        for bad in [
+            "https://share.example.net",
+            "https://go.SHARE.example.net/x",
+            "https://go.share.example.net.",
+            "http://go.example.net",
+            "go.example.net",
+        ] {
+            cfg.wake_url = Some(bad.to_owned());
+            assert_flags(&cfg, "wake_url");
+        }
     }
 }

@@ -510,3 +510,44 @@ async fn the_internal_listener_refuses_a_public_address() {
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
     assert!(h.gateway.clone().serve_internal(listener).await.is_err());
 }
+
+#[tokio::test]
+async fn only_guests_keep_the_gateway_from_going_idle() {
+    const LIMIT: Duration = Duration::from_millis(400);
+    let h = harness().await;
+
+    let mut request = h.request("docs.share.test", "/ws", true);
+    request
+        .headers_mut()
+        .insert(CONNECTION, "upgrade".parse().unwrap());
+    request
+        .headers_mut()
+        .insert(UPGRADE, "echo".parse().unwrap());
+    let upgraded = hyper::upgrade::on(h.send(request).await).await.unwrap();
+    let while_open = tokio::time::timeout(LIMIT * 3, h.gateway.until_idle(LIMIT)).await;
+    assert!(while_open.is_err(), "an open connection is activity");
+    drop(upgraded);
+
+    h.gateway.last_request.store(0, Ordering::Relaxed);
+    let strangers = async {
+        loop {
+            for (host, signed_in) in [
+                ("docs.share.test", false),
+                ("nosuch.share.test", false),
+                ("photos.share.test", true),
+                ("auth.share.test", false),
+            ] {
+                h.send(h.request(host, "/", signed_in)).await;
+            }
+        }
+    };
+    tokio::select! {
+        () = h.gateway.until_idle(LIMIT) => {}
+        () = strangers => {}
+        () = tokio::time::sleep(LIMIT * 10) => panic!("strangers kept the gateway awake"),
+    }
+    assert_eq!(h.gateway.last_request.load(Ordering::Relaxed), 0);
+
+    h.send(h.request("docs.share.test", "/echo", true)).await;
+    assert_ne!(h.gateway.last_request.load(Ordering::Relaxed), 0);
+}

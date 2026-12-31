@@ -15,6 +15,8 @@ allowed_backends = ["10.0.0.1/32"]
 # optional; share_domain must not equal or sit beneath any of these
 internal_domains = ["internal.example.net"]
 
+wake_url = "https://go.example.net"
+
 [control_plane]
 url       = "http://control.internal.example.net:9443"
 audit_url = "http://control.internal.example.net:9444"

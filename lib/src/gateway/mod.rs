@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -214,6 +214,21 @@ impl Gateway {
         }
     }
 
+    pub async fn until_idle(&self, limit: Duration) {
+        let tick = (limit / 10).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let mut last_request = self.last_request.load(Ordering::Relaxed);
+        let mut quiet_since = Instant::now();
+        while quiet_since.elapsed() < limit {
+            tokio::time::sleep(tick).await;
+            let latest = self.last_request.load(Ordering::Relaxed);
+            if latest != last_request || self.active.load(Ordering::Relaxed) > 0 {
+                last_request = latest;
+                quiet_since = Instant::now();
+            }
+        }
+        tracing::info!(idle_secs = limit.as_secs(), "no guest activity; stopping");
+    }
+
     pub async fn refresh(&self) {
         let running = self.state.load().config.version;
         let fetched = self
@@ -239,7 +254,6 @@ impl Gateway {
         let state = self.state.load_full();
         let config = &state.config;
         let now = Utc::now();
-        self.last_request.store(now.timestamp(), Ordering::Relaxed);
         let host = request
             .headers()
             .get(HOST)
@@ -277,7 +291,10 @@ impl Gateway {
             },
         });
         match decision {
-            Decision::Serve { backend, .. } => proxy::forward(self, backend, request, peer).await,
+            Decision::Serve { backend, .. } => {
+                self.last_request.store(now.timestamp(), Ordering::Relaxed);
+                proxy::forward(self, backend, request, peer).await
+            }
             Decision::Login { rd } => {
                 let path = request
                     .uri()

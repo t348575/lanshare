@@ -28,6 +28,7 @@ tailscaled --tun=userspace-networking \
 wait_for test -S "$SOCKET"
 tailscale --socket="$SOCKET" up \
           --auth-key="$MESH_AUTHKEY" \
+          ${MESH_TAGS:+"--advertise-tags=$MESH_TAGS"} \
           --hostname="${MESH_HOSTNAME:-lanshare-gw}" \
           --accept-routes=false \
           --accept-dns=true \
@@ -37,9 +38,21 @@ tailscale --socket="$SOCKET" up \
 unset MESH_AUTHKEY
 wait_for nc -z 127.0.0.1 "$SOCKS_PORT"
 tailscale --socket="$SOCKET" serve --bg --http="$RELOAD_PORT" "http://127.0.0.1:$RELOAD_PORT"
+leave_mesh() {
+  timeout 5 tailscale --socket="$SOCKET" logout || true
+}
 # -----------------------------------------------------------------------------
 
-exec lanshare serve \
+lanshare serve \
   --socks5 "127.0.0.1:$SOCKS_PORT" \
   --internal-listen "127.0.0.1:$RELOAD_PORT" \
-  "$@"
+  "$@" &
+GATEWAY=$!
+trap 'kill -TERM "$GATEWAY" 2>/dev/null || true' TERM INT
+STATUS=0
+while kill -0 "$GATEWAY" 2>/dev/null; do
+  STATUS=0
+  wait "$GATEWAY" || STATUS=$?
+done
+leave_mesh
+exit "$STATUS"

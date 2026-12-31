@@ -25,6 +25,8 @@ pub struct ShareView {
     #[serde(flatten)]
     pub share: Share,
     pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 impl ShareView {
@@ -35,7 +37,11 @@ impl ShareView {
             .filter(|name| cfg.services.contains_key(*name))
             .map(|name| service_url(cfg, name))
             .collect();
-        Self { share, urls }
+        let link = cfg
+            .wake_url
+            .as_ref()
+            .map(|url| format!("{}/{}", url.trim_end_matches('/'), share.id));
+        Self { share, urls, link }
     }
 }
 

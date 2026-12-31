@@ -240,6 +240,13 @@ async fn admin_rejects_unknown_references_and_non_members() {
     }
     let (_, _, body) = call(&router, Method::GET, &uri, &auth, None).await;
     assert_eq!(body["urls"], json!(["https://docs.share.example.net"]));
+    assert_eq!(body.get("link"), None);
+
+    let mut cfg = Config::clone(&control.config.load());
+    cfg.wake_url = Some("https://go.example.net/".to_owned());
+    control.config.store(Arc::new(cfg));
+    let (_, _, body) = call(&router, Method::GET, &uri, &auth, None).await;
+    assert_eq!(body["link"], format!("https://go.example.net/{id}"));
 }
 
 #[tokio::test]

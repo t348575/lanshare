@@ -55,6 +55,8 @@ leaves the shares in place.
 | `LANSHARE_CONFIG_URL` | yes: reached through the mesh | |
 | `LANSHARE_AUDIT_URL` | yes: reached through the mesh | |
 | `MESH_HOSTNAME` | no | `lanshare-gw` |
+| `MESH_TAGS` | only with an OAuth client secret as the key, which needs the tag stated: `tag:lanshare-gw` | |
+| `LANSHARE_IDLE_EXIT` | no: exits after this long without a guest, like `15m` | never |
 | `MESH_SOCKS_PORT` | no | `1055` |
 | `RELOAD_PORT` | no | `8080`, loopback only, published to the mesh |
 | `MESH_STATE_DIR` | no | `/var/lib/tailscale`, needs a writable tmpfs |
@@ -72,6 +74,11 @@ only holds the daemon's socket and caches.
 The gateway exits when the SOCKS5 port stops accepting connections for about
 five seconds, and it exits immediately on `SIGTERM`. The restart policy brings it
 back after the first.
+
+With `LANSHARE_IDLE_EXIT` it also exits, with status 0, when no guest has used it
+for that long. Drop `--restart unless-stopped` when you set it, or Docker starts
+the container straight back up. On every exit the entrypoint logs out of the mesh
+first, waiting at most five seconds, so allow about ten seconds for a stop.
 
 ## Swapping the mesh
 

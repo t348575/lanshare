@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
@@ -112,6 +113,13 @@ enum Commands {
             help = "Dial backends through this SOCKS5 proxy [default: direct]"
         )]
         socks5: Option<SocketAddr>,
+        #[arg(
+            long,
+            env = "LANSHARE_IDLE_EXIT",
+            value_parser = idle_limit,
+            help = "Exit after this long without a guest, like 15m [default: never]"
+        )]
+        idle_exit: Option<Duration>,
     },
     #[command(about = "Manage shares through the admin API")]
     Share {
@@ -325,6 +333,7 @@ async fn run(command: Commands) -> Result<()> {
             listen,
             internal_listen,
             socks5,
+            idle_exit,
         } => {
             let token =
                 env::var("LANSHARE_GATEWAY_TOKEN").wrap_err("LANSHARE_GATEWAY_TOKEN is unset")?;
@@ -340,15 +349,22 @@ async fn run(command: Commands) -> Result<()> {
                     None => std::future::pending().await,
                 }
             };
+            let idle = async {
+                match idle_exit {
+                    Some(limit) => gateway.until_idle(limit).await,
+                    None => std::future::pending().await,
+                }
+            };
             let internal = tokio::spawn(
                 gateway
                     .clone()
                     .serve_internal(TcpListener::bind(internal_listen).await?),
             );
             tokio::select! {
-                served = gateway.serve(TcpListener::bind(listen).await?) => served?,
+                served = gateway.clone().serve(TcpListener::bind(listen).await?) => served?,
                 internal = internal => internal??,
                 () = proxy_gone => bail!("the SOCKS5 proxy stopped accepting connections"),
+                () = idle => {}
                 stopped = shutdown() => stopped?,
             }
             Ok(())
@@ -391,19 +407,13 @@ fn ago(value: &str) -> Result<DateTime<Utc>, String> {
     point(value, -1)
 }
 
-fn point(value: &str, direction: i32) -> Result<DateTime<Utc>, String> {
-    if let Ok(at) = value.parse() {
-        return Ok(at);
-    }
-    if let Ok(time) = NaiveTime::parse_from_str(value, "%H:%M") {
-        return Ok(Utc::now().date_naive().and_time(time).and_utc());
-    }
+fn step(value: &str) -> Option<TimeDelta> {
     let (amount, unit) = value
         .char_indices()
         .next_back()
         .map(|(split, _)| value.split_at(split))
         .unwrap_or_default();
-    let step = amount
+    amount
         .parse::<u32>()
         .ok()
         .map(i64::from)
@@ -413,7 +423,24 @@ fn point(value: &str, direction: i32) -> Result<DateTime<Utc>, String> {
             "d" => TimeDelta::try_days(amount),
             "w" => TimeDelta::try_weeks(amount),
             _ => None,
-        });
+        })
+}
+
+fn idle_limit(value: &str) -> Result<Duration, String> {
+    step(value)
+        .and_then(|step| step.to_std().ok())
+        .filter(|limit| !limit.is_zero())
+        .ok_or_else(|| format!("{value}: expected a duration like 15m or 1h"))
+}
+
+fn point(value: &str, direction: i32) -> Result<DateTime<Utc>, String> {
+    if let Ok(at) = value.parse() {
+        return Ok(at);
+    }
+    if let Ok(time) = NaiveTime::parse_from_str(value, "%H:%M") {
+        return Ok(Utc::now().date_naive().and_time(time).and_utc());
+    }
+    let step = step(value);
     step.and_then(|step| Utc::now().checked_add_signed(step * direction))
         .ok_or_else(|| "expected RFC 3339, HH:MM, or a duration like 30m, 12h, 7d, 2w".to_owned())
 }
@@ -617,6 +644,14 @@ fn default_state_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_limit_refuses_zero_and_timestamps() {
+        assert_eq!(idle_limit("15m"), Ok(Duration::from_secs(900)));
+        for bad in ["0m", "-5m", "15", "", "17:00", "2027-01-15T00:00:00Z"] {
+            assert!(idle_limit(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn when_accepts_timestamps_and_durations_from_now() {
